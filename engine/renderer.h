@@ -5,7 +5,7 @@
 
 #include <vector>
 
-#include "math.h"
+#include "vecmath.h"
 #include "terrain.h"
 #include "vk_context.h"
 

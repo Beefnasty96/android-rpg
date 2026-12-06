@@ -1,7 +1,7 @@
 // Game state shared by all platforms: the world, the player, and the camera.
 #pragma once
 #include "input.h"
-#include "math.h"
+#include "vecmath.h"
 #include "renderer.h"
 #include "terrain.h"
 
