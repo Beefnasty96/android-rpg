@@ -18,13 +18,11 @@ void main() {
     vec3 lit = c * (kSunColor * diff + kSkyAmbient * (0.55 + 0.45 * n.y));
     if (vWater > 0.5) {
         // Water: mostly sky reflection towards the horizon.
-        // Same look as the near water (which is see-through over a sandy bed).
+        // Same look as deep near water.
         vec3 v = normalize(-vWorld);
         float fres = pow(1.0 - max(v.y, 0.0), 4.0);
         vec3 sky = mix(pc.fogColorEnd.rgb, srgbToLinear(vec3(0.35, 0.52, 0.75)), 0.5);
-        vec3 w = mix(srgbToLinear(vec3(0.07, 0.20, 0.27)), sky, 0.25 + 0.65 * fres);
-        vec3 bed = srgbToLinear(vec3(0.62, 0.58, 0.48)) * (kSunColor * max(normalize(pc.sunFogStart.xyz).y, 0.0) + kSkyAmbient);
-        lit = mix(w, bed, (1.0 - mix(0.72, 0.96, fres)));
+        lit = mix(srgbToLinear(vec3(0.02, 0.09, 0.14)), sky, 0.12 + 0.6 * fres);
     }
     outColor = vec4(mix(lit, pc.fogColorEnd.rgb, fogFactor(dist, pc.sunFogStart.w, pc.fogColorEnd.w)), 1.0);
 }

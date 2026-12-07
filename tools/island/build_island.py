@@ -172,6 +172,8 @@ def prepare(npz):
     G["lakelab"] = nd.grey_dilation(lab, size=(7, 7))
     G["lakecore"] = (lab > 0).astype(np.float32)
     G["lakeblur"] = nd.gaussian_filter(G["lakecore"], 2.0)
+    # Distance from the shore inside each lake (design cells, 700 m), for its depth.
+    G["lakedist"] = nd.gaussian_filter(nd.distance_transform_edt(lab > 0).astype(np.float32), 1.0)
     G["lakelevel"] = levels
     log(f"design grid {n}x{n}: {nl} lakes")
     recv, acc, flat = stream_routing(H, land, lake, lab, levels, d["moist"], n, bio)
@@ -568,7 +570,7 @@ def add_ponds(X, Z, h, water, tx, tz):
             # Irregular outline: the radius wobbles with position.
             wob = 1 + 0.32 * fbm(xs, zs, max(r * 1.6, 150), 3, 61 + int(seed * 1000))
             rho = np.hypot(xs - cxp, zs - czp) / (r * wob)
-            depth = 1.2 + r / 55
+            depth = min(3.0 + r / 30, 20.0)     # ponds 4-5 m deep, small lakes up to 20 m
             bed = lvl - depth * np.clip(1 - rho * rho, 0, 1) - 0.15
             dd = np.maximum(rho - 1, 0) * r
             bank = lvl + 0.25 + dd * 0.05 + dd * dd * (0.07 / (r * (rho_max - 1)))   # flat shore, steeper back
@@ -614,7 +616,10 @@ def build_tile(tx, tz):
     if lab.any():
         lvl = G["lakelevel"][lab]
         core = smoothstep(0.35, 0.65, bilinear(G["lakecore"], cz, cx) + 0.25 * fbm(X, Z, 1400, 4, 52))
-        bed = np.minimum(h, lvl - 1.5 - 4 * smoothstep(-0.2, 0.6, fbm(X, Z, 900, 3, 51)))
+        # Shelving down from the shore to deep water in the middle (up to ~45 m in big lakes).
+        dist = bilinear(G["lakedist"], cz, cx)
+        deep = np.minimum(3 + 9 * dist, 45) * (0.8 + 0.4 * smoothstep(-0.4, 0.6, fbm(X, Z, 1800, 3, 51)))
+        bed = np.minimum(h, lvl - 2.5 - deep)
         h = h + (bed - h) * core
         wet = (lab > 0) & (h < lvl)
         water = np.where(wet, np.maximum(water, lvl), water)
@@ -653,7 +658,7 @@ def build_tile(tx, tz):
         d = np.sqrt(best)
         wid = np.where(wid < -1e8, 0, wid)
         near = d < wid + 400
-        depth = 1.6 + wid / 28
+        depth = 2.5 + wid / 9           # streams ~4 m deep, big rivers ~14 m
         bed = lvl - depth * (1 - np.clip(d / np.maximum(wid, 1), 0, 1) ** 2)
         bank = lvl + 0.35 + np.maximum(d - wid, 0) * 0.22
         carved = np.where(d < wid, np.minimum(h, bed), np.minimum(h, bank))

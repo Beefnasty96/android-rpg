@@ -1,5 +1,5 @@
 // Renders the world from a few camera positions into PPM images, no window needed.
-// Usage: rpg_screenshot island-v2.mwp out_prefix [width height]
+// Usage: rpg_screenshot island-v3.mwp out_prefix [width height]
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -20,7 +20,7 @@ using namespace rpg;
 
 int main(int argc, char** argv) {
     if (argc < 3) {
-        std::fprintf(stderr, "usage: %s island-v2.mwp out_prefix [w h]\n", argv[0]);
+        std::fprintf(stderr, "usage: %s island-v3.mwp out_prefix [w h]\n", argv[0]);
         return 1;
     }
     uint32_t W = argc > 4 ? (uint32_t)std::atoi(argv[3]) : 1280;
