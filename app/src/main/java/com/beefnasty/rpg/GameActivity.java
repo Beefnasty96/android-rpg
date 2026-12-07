@@ -100,13 +100,13 @@ public class GameActivity extends NativeActivity {
             partFile().delete();
             DownloadManager.Request req = new DownloadManager.Request(Uri.parse(WORLD_URL))
                     .setTitle("Island world data")
-                    .setDescription("Downloading the game world (about 400 MB)")
+                    .setDescription("Downloading the game world (about 430 MB)")
                     .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE)
                     .setAllowedOverMetered(true)
                     .setDestinationInExternalFilesDir(this, null, WORLD_FILE + ".part");
             downloadId = dm.enqueue(req);
             prefs.edit().putLong(PREF_DOWNLOAD, downloadId).apply();
-            Toast.makeText(this, "Downloading the island world (about 400 MB, one time only). "
+            Toast.makeText(this, "Downloading the island world (about 430 MB, one time only). "
                     + "Progress is in your notifications.", Toast.LENGTH_LONG).show();
         }
         handler.postDelayed(this::poll, 1000);
