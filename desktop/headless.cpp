@@ -122,6 +122,34 @@ int main(int argc, char** argv) {
     DVec3 desert = inRegion(0.56, 0.74, kRegionDesert, high);
     DVec3 jungle = inRegion(0.55, 0.89, kRegionJungle, flat);
 
+    // A dry spot about 150 m from inland water (a pond, lake or stream), and the yaw that faces it.
+    auto inlandWater = [&](double x, double z) {
+        float w = T.waterAt(x, z);
+        return w > 2.0f && w > T.heightAt(x, z) + 0.3f;
+    };
+    auto byWater = [&](double fx, double fz, float& yaw) {
+        DVec3 at = find(DVec3{fx * 840000.0, 0, fz * 840000.0}, [&](double x, double z, float) {
+            int wet = 0;
+            for (int k = 0; k < 16; ++k) {
+                float a = k * kPi / 8;
+                wet += inlandWater(x + 150 * std::sin(a), z - 150 * std::cos(a));
+            }
+            return (wet >= 2 && wet <= 7 ? 5.0f : 0.0f) - T.slopeAt(x, z);
+        });
+        float sx = 0, sz = 0;
+        for (int k = 0; k < 16; ++k) {
+            float a = k * kPi / 8;
+            if (inlandWater(at.x + 150 * std::sin(a), at.z - 150 * std::cos(a))) { sx += std::sin(a); sz -= std::cos(a); }
+        }
+        yaw = std::atan2(sx, -sz);
+        return at;
+    };
+    float yPondF, yPondA, yCreek, yPondJ;
+    DVec3 pondForest = byWater(0.50, 0.33, yPondF);
+    DVec3 pondArctic = byWater(0.55, 0.18, yPondA);
+    DVec3 creekPlains = byWater(0.47, 0.47, yCreek);
+    DVec3 pondJungle = byWater(0.50, 0.86, yPondJ);
+
     struct Shot { const char* name; DVec3 at; float yaw; float walk; float lift; float pitch; };
     const Shot shots[] = {
         {"spawn", spawn, sy, 0.0f, 0.0f, -0.05f},
@@ -142,6 +170,12 @@ int main(int argc, char** argv) {
         {"desert", desert, 2.5f, 0.0f, 2.0f, -0.06f},
         {"jungle", jungle, 0.0f, 0.0f, 0.0f, 0.04f},
         {"jungle_aerial", jungle, 0.0f, 0.0f, 150.0f, -0.30f},
+        {"water_forest", pondForest, yPondF, 0.0f, 0.0f, -0.06f},
+        {"water_forest_aerial", pondForest, yPondF, 0.0f, 300.0f, -0.45f},
+        {"water_arctic", pondArctic, yPondA, 0.0f, 2.0f, -0.06f},
+        {"water_plains", creekPlains, yCreek, 0.0f, 2.0f, -0.06f},
+        {"water_plains_aerial", creekPlains, yCreek, 0.0f, 300.0f, -0.45f},
+        {"water_jungle", pondJungle, yPondJ, 0.0f, 0.0f, -0.04f},
     };
     InputState idle;
     for (const Shot& s : shots) {

@@ -225,15 +225,24 @@ std::shared_ptr<TerrainTile> Terrain::buildTile(int tx, int tz) {
         return t.water[(size_t)std::clamp(z, 0, S - 1) * S + std::clamp(x, 0, S - 1)];
     };
 
-    // Sand on low shores: dry land within ~2 samples of water and only a few metres above it.
+    // Sand on low shores: dry land within ~2 samples of the sea and only a few metres above
+    // it. Ponds, lakes and streams (water above sea level) get only a thin, patchy strip, so
+    // most inland shores stay grassy.
     t.sand.assign(n, 0);
     for (int z = 0; z < S; ++z)
         for (int x = 0; x < S; ++x) {
-            float lvl = 0;
+            float sea = 0, inland = 0;
             for (int dz = -2; dz <= 2; ++dz)
-                for (int dx = -2; dx <= 2; ++dx) lvl = std::max(lvl, W(x + dx, z + dz));
-            if (lvl <= 0) continue;
-            float s = std::clamp(1.0f - (H(x, z) - lvl) / 6.0f, 0.0f, 1.0f);
+                for (int dx = -2; dx <= 2; ++dx) {
+                    float w = W(x + dx, z + dz);
+                    if (w <= 0) continue;
+                    if (w < 1.0f) sea = std::max(sea, w);
+                    else if (std::abs(dx) <= 1 && std::abs(dz) <= 1) inland = std::max(inland, w);
+                }
+            float s = 0;
+            if (sea > 0) s = std::clamp(1.0f - (H(x, z) - sea) / 6.0f, 0.0f, 1.0f);
+            if (inland > 0) s = std::max(s, 0.45f * std::clamp(1.0f - (H(x, z) - inland) / 2.0f, 0.0f, 1.0f));
+            if (s <= 0) continue;
             // Swamp pools and the mushroom crater lake have muddy, mossy edges, not beaches.
             uint8_t reg = t.region[(size_t)z * S + x];
             if (reg == kRegionSwamp || reg == kRegionMushroom) s *= 0.25f;

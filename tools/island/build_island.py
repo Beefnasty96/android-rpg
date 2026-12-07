@@ -10,6 +10,10 @@ Pipeline:
          wind-blown dunes in the desert, a gentle taper towards the coast for beaches
        - lakes at one flat level each, rivers carved as smooth meandering channels whose
          water surface only ever runs downhill, scattered pools in the swamp
+       - inland water about as plentiful as Michigan's: a dense, branching stream network
+         (routed over a lightly roughened copy of the design surface so streams gather
+         instead of running in parallel) and ~9,000 ponds and small lakes; the desert keeps
+         a single river
        - a biome id for every sample, with organic, noisy borders between regions
   3. Tiles are delta + zlib compressed into the pack.
 
@@ -154,6 +158,7 @@ def prepare(npz):
     G["mount"] = nd.gaussian_filter(np.clip((H - 650) / 1300, 0, 1), 1.5).astype(np.float32)
     G["dune"] = onehot(B_DESERT) * np.clip((dcoast - 4) / 10, 0, 1)
     G["swamp"] = onehot(B_SWAMP)
+    G["dcoast"] = dcoast
     G["taper"] = np.where(land, np.clip(dcoast / 3.0, 0.08, 1.0), 0.08).astype(np.float32)
     # Lakes: one flat level each.
     lab, nl = nd.label(lake, structure=np.ones((3, 3)))
@@ -169,7 +174,56 @@ def prepare(npz):
     G["lakeblur"] = nd.gaussian_filter(G["lakecore"], 2.0)
     G["lakelevel"] = levels
     log(f"design grid {n}x{n}: {nl} lakes")
-    build_rivers(land, lake, recv, acc, filled, n, lab, levels)
+    recv, acc, flat = stream_routing(H, land, lake, lab, levels, d["moist"], n, bio)
+    build_rivers(land, lake, recv, acc, filled, n, lab, levels, bio, flat)
+
+
+def stream_routing(H, land, lake, lab, levels, moist, n, bio):
+    """Flow directions for the stream network. The design surface is smooth, so plain
+    steepest-descent routing makes long parallel streams on every even slope. A few tens of
+    metres of rolling noise gives the water hollows to gather in, so streams branch like real
+    ones. Lakes stay flat at their own level."""
+    import heapq
+    yy, xx = np.mgrid[0:n, 0:n] * CELL
+    S = H + 22 * fbm(xx.astype(np.float64), yy.astype(np.float64), 7000, 4, 71) \
+          + 8 * fbm(xx.astype(np.float64), yy.astype(np.float64), 2100, 2, 72)
+    S = np.where(lab > 0, levels[lab], S)
+    # Across flat ground (hollows, lake shores) each step costs a little more where this
+    # field is high, so water gathers into winding channels instead of straight parallel lines.
+    cost = 0.02 + 0.3 * (0.5 + 0.5 * fbm(xx.astype(np.float64), yy.astype(np.float64), 3000, 3, 73))
+    filled = np.where(land, np.inf, 0.0)
+    visited = ~land.copy()
+    heap = []
+    edge = land & nd.binary_dilation(~land)
+    for r, c in zip(*np.nonzero(edge)):
+        filled[r, c] = S[r, c]
+        visited[r, c] = True
+        heap.append((S[r, c], r, c))
+    heapq.heapify(heap)
+    recv = np.full((n, n), -1, np.int64)
+    D8 = [(-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (-1, 1), (1, -1), (1, 1)]
+    while heap:
+        h, r, c = heapq.heappop(heap)
+        for dr, dc in D8:
+            rr, cc = r + dr, c + dc
+            if 0 <= rr < n and 0 <= cc < n and not visited[rr, cc]:
+                visited[rr, cc] = True
+                nh = max(S[rr, cc], h + cost[rr, cc])
+                filled[rr, cc] = nh
+                recv[rr, cc] = r * n + c
+                heapq.heappush(heap, (nh, rr, cc))
+    order = np.argsort(-filled, axis=None)
+    # Michigan-like: every biome but the desert gets enough rain for a dense stream network.
+    rain = np.where(bio == B_DESERT, 0.1, moist.clip(0.6, 2))
+    acc = (rain * land).ravel().astype(np.float64)
+    rv = recv.ravel()
+    for i in order:
+        j = rv[i]
+        if j >= 0:
+            acc[j] += acc[i]
+    acc = acc.reshape(n, n)
+    log("stream routing done")
+    return recv, acc, filled - S > 0.5
 
 
 def coarse_coords(X, Z):
@@ -203,8 +257,35 @@ def base_height(X, Z):
 
 
 # ------------------------------------------------------------------------------- rivers
-def build_rivers(land, lake, recv, acc, filled, n, lakelab, lakelevels):
-    river = land & (acc > 900) & ~lake
+RIVER_ACC = 5         # design cells (0.49 km2 each) draining into a cell before it carries a stream
+BIG_ACC = 40000       # drainage of the widest rivers
+
+
+HUG_OFFSETS = None
+
+
+def build_rivers(land, lake, recv, acc, filled, n, lakelab, lakelevels, bio, flat):
+    # Streams about as dense as Michigan's (one every few km), except the desert, which gets
+    # exactly one river: the longest one that crosses it.
+    global HUG_OFFSETS
+    HUG_OFFSETS = [dy * n + dx for dy in range(-2, 3) for dx in range(-2, 3) if (dy, dx) != (0, 0)]
+    river = land & (acc > RIVER_ACC) & ~lake
+    desert = bio == B_DESERT
+    main = np.zeros(n * n, bool)
+    desf, accf_, recvf_ = desert.ravel(), acc.ravel(), recv.ravel()
+    best = (0, -1)
+    for c in np.nonzero(desf & (accf_ > 200))[0]:      # the longest run of real river across the sand
+        L, q = 0, c
+        while q >= 0 and desf[q]:
+            L += 1
+            q = recvf_[q]
+        if L > best[0]:
+            best = (L, c)
+    q = best[1]
+    while q >= 0 and desf[q]:
+        main[q] = True
+        q = recvf_[q]
+    river &= ~desert | main.reshape(n, n)
     rflat = river.ravel()
     recvf = recv.ravel()
     # For each cell, the upstream neighbour carrying the most water (to run outlets back into lakes).
@@ -218,31 +299,56 @@ def build_rivers(land, lake, recv, acc, filled, n, lakelab, lakelevels):
     has_up[up[up >= 0]] = True
     idx = np.nonzero(rflat)[0]
     heads = idx[~has_up[idx]]
+    # No stream springs up on flat filled-in ground (they would run in parallel lines there);
+    # streams from higher ground still cross it.
+    heads = heads[~flat.ravel()[heads]]
     heads = heads[np.argsort(-acc.ravel()[heads])]   # biggest rivers claim their channel first
     visited = np.zeros(n * n, bool)
     accf = acc.ravel()
     lakef = lake.ravel()
     paths = []   # list of (points Nx2, acc N, ends_at_junction, start level)
+    owner_cell = np.full(n * n, -1, np.int64)
     for h in heads:
         if visited[h]:
             continue
         cells = [h]
         visited[h] = True
         c = h
-        junction = sea = False
+        junction = sea = into_lake = False
         while True:
             d = recvf[c]
             if d < 0:
                 sea = True
                 break
             cells.append(d)
-            if lakef[d] or not rflat[d]:
+            if lakef[d]:
+                into_lake = True
+                break
+            if not rflat[d]:
                 break
             if visited[d]:
                 junction = True
                 break
             visited[d] = True
             c = d
+        # On an even slope, neighbouring cells drain side by side in straight parallel lines.
+        # Keep only the strongest of such a bundle: drop a stream that hugs one already laid.
+        # (A tributary may run beside the river it joins only for its last few cells.)
+        tgt = owner_cell[cells[-1]] if junction else -2
+        hug = 0
+        for k, q in enumerate(cells[:-2]):
+            near_end = k >= len(cells) - 6
+            for o in HUG_OFFSETS:
+                nb = q + o
+                if 0 <= nb < n * n and owner_cell[nb] >= 0 and not (near_end and owner_cell[nb] == tgt):
+                    hug += 1
+                    break
+        if hug >= 2:
+            for q in cells[:-1] if junction else cells:
+                visited[q] = False
+            continue
+        for q in cells[:-1] if junction else cells:
+            owner_cell[q] = len(paths)
         # A lake outlet: start the channel a little way inside the lake, at the lake's level.
         start = None
         u = best_up[h]
@@ -263,10 +369,10 @@ def build_rivers(land, lake, recv, acc, filled, n, lakelab, lakelevels):
             dirv /= np.linalg.norm(dirv) + 1e-9
             pts = np.vstack([pts, pts[-1] + dirv * 1800])
             a = np.append(a, a[-1])
-        paths.append([pts, a, junction, start])
+        paths.append([pts, a, junction, start, not (sea or junction or into_lake)])
     # Smooth (Chaikin) and meander with a position-based offset field, then densify.
     out = []
-    for pts, a, junction, start in paths:
+    for pts, a, junction, start, dead in paths:
         for _ in range(3):
             q = 0.75 * pts[:-1] + 0.25 * pts[1:]
             r = 0.25 * pts[:-1] + 0.75 * pts[1:]
@@ -283,23 +389,59 @@ def build_rivers(land, lake, recv, acc, filled, n, lakelab, lakelevels):
         a = np.interp(si, s, a)
         off = np.stack([fbm(pts[:, 0], pts[:, 1], 2600, 3, 21), fbm(pts[:, 0], pts[:, 1], 2600, 3, 22)], 1)
         pts = pts + off * 230
-        out.append([pts, a, junction, start])
+        out.append([pts, a, junction, start, dead])
     # Tributaries end exactly on the river they join.
-    allp = np.vstack([p for p, _, _, _ in out])
-    owner = np.concatenate([np.full(len(p), i) for i, (p, _, _, _) in enumerate(out)])
+    allp = np.vstack([o[0] for o in out])
+    owner = np.concatenate([np.full(len(o[0]), i) for i, o in enumerate(out)])
+    first = np.concatenate([[0], np.cumsum([len(o[0]) for o in out])])
     tree = cKDTree(allp)
-    for i, (p, a, junction, _) in enumerate(out):
+    target = [None] * len(out)
+    for i, (p, a, junction, _, _) in enumerate(out):
         if junction:
             dist, k = tree.query(p[-1], k=8)
             for dd, kk in zip(dist, k):
                 if owner[kk] != i and dd < 900:
                     p[-1] = allp[kk]
+                    target[i] = (owner[kk], kk - first[owner[kk]])
                     break
+    # A small stream must not saw a gorge through a ridge its coarse path crosses: it starts
+    # below the last spot where it would have to dig deep. A tributary whose junction is
+    # cut away with that goes too, so no stream ever ends in mid air.
+    trim = np.zeros(len(out), np.int64)
+    drop = np.zeros(len(out), bool)
+    for i, (p, a, junction, start, _) in enumerate(out):
+        t = np.clip((np.log(a) - math.log(RIVER_ACC)) / (math.log(BIG_ACC) - math.log(RIVER_ACC)), 0, 1)
+        if t.max() < 0.45 and start is None:
+            ground = base_height(p[:, 0], p[:, 1])
+            r_, c_ = nearest_cell(p[:, 0], p[:, 1])
+            limit = 60 if (G["bio"][r_, c_] == B_MOUNT).mean() > 0.5 else 28   # gorges in the mountains
+            deep = np.nonzero(ground - np.minimum.accumulate(ground) > limit)[0]
+            if len(deep):
+                trim[i] = deep[-1] + 1
+            drop[i] = len(p) - trim[i] < 12
+        if out[i][4]:
+            # Ends without reaching the sea, a lake or another river: only fine where it runs
+            # out into the desert sand.
+            r_, c_ = nearest_cell(p[-1:, 0], p[-1:, 1])
+            if G["bio"][r_[0], c_[0]] != B_DESERT:
+                drop[i] = True
+    for i in range(len(out)):   # parents come before their tributaries
+        if out[i][2]:
+            tg = target[i]
+            if tg is None or drop[tg[0]] or tg[1] < trim[tg[0]]:
+                drop[i] = True
     # Water level: follow the ground downhill, never rising.
     verts, levels, widths, segs = [], [], [], []
     base = 0
-    for p, a, _, start in out:
-        h = base_height(p[:, 0], p[:, 1]) - 1.2
+    kept = 0
+    for i, (p, a, _, start, dead) in enumerate(out):
+        if drop[i]:
+            continue
+        p, a = p[trim[i]:], a[trim[i]:]
+        t = np.clip((np.log(a) - math.log(RIVER_ACC)) / (math.log(BIG_ACC) - math.log(RIVER_ACC)), 0, 1)
+        ground = base_height(p[:, 0], p[:, 1])
+        kept += 1
+        h = ground - 1.2
         if start is not None:
             # Inside the lake the surface is the lake's own level; it only drops after the outlet.
             r_, c_ = nearest_cell(p[:, 0], p[:, 1])
@@ -316,8 +458,11 @@ def build_rivers(land, lake, recv, acc, filled, n, lakelab, lakelevels):
         raised = np.where(lk > 0, np.maximum(lvl, G["lakelevel"][lk]), lvl)
         lvl = lvl + wl * (raised - lvl)
         lvl = np.maximum(lvl, SEA)
-        t = np.clip((np.log(a) - math.log(900)) / (math.log(40000) - math.log(900)), 0, 1)
-        w = 12 + 95 * t                                           # half width, m
+        w = 17 + 90 * t           # half width, m (30 m samples: narrower creeks would break up)
+        if dead:
+            # Runs out into the desert sands: narrow away to nothing over the last ~2 km.
+            fade = np.clip((len(w) - 1 - np.arange(len(w))) / 22.0, 0, 1)
+            w = w * fade - 14 * (1 - fade)
         verts.append(p); levels.append(lvl); widths.append(w)
         k = np.arange(len(p) - 1) + base
         segs.append(np.stack([k, k + 1], 1))
@@ -338,10 +483,93 @@ def build_rivers(land, lake, recv, acc, filled, n, lakelab, lakelevels):
                 buckets.setdefault(tz * TILES + tx, []).append(i)
     G["rV"], G["rL"], G["rW"], G["rS"] = V, L, W, S
     G["rB"] = {k: np.array(v) for k, v in buckets.items()}
-    log(f"rivers: {len(out)} channels, {len(S)} segments, {sum(len(p) for p, _, _, _ in out) * 0.09:.0f} km")
+    G["rTree"] = cKDTree(V)
+    log(f"rivers: {kept} channels, {len(S)} segments, {len(V) * 0.09:.0f} km")
 
 
 # ------------------------------------------------------------------------------- tiles
+# ------------------------------------------------------------------------------- ponds
+POND_CELL = 3000.0     # one candidate pond per 3 km square: ~10,000 ponds and small lakes,
+                       # about what Michigan has (11,000 lakes over 2 ha)
+POND_CHANCE = {B_ARCTIC: 0.9, B_FOREST: 0.85, B_PLAINS: 0.6, B_SWAMP: 0.7, B_MUSH: 0.85,
+               B_DESERT: 0.0, B_JUNGLE: 0.65, B_MOUNT: 0.6}
+POND_RMAX = 650.0
+POND_REACH = 2000.0    # farthest a pond's bowl can reach from its centre
+
+
+def pond_at(ix, iz):
+    """The pond of candidate square (ix, iz), or None. A pure function of the square."""
+    hs = [_hash(np.int64(ix), np.int64(iz), 900 + k) / 4294967296.0 for k in range(5)]
+    cxp = (ix + 0.15 + 0.7 * hs[0]) * POND_CELL
+    czp = (iz + 0.15 + 0.7 * hs[1]) * POND_CELL
+    rr, cc = nearest_cell(np.array([cxp]), np.array([czp]))
+    b = int(G["bio"][rr[0], cc[0]])
+    if hs[2] > POND_CHANCE.get(b, 0.0):
+        return None
+    cz, cx = coarse_coords(np.array([cxp]), np.array([czp]))
+    if bilinear(G["sea"], cz, cx)[0] > 0 or G["dcoast"][rr[0], cc[0]] < 3:
+        return None
+    if bilinear(G["lakeblur"], cz, cx)[0] > 0.02:
+        return None
+    # Mostly ponds, some small lakes: radius 70 m .. 650 m, small ones far more common.
+    r = 70.0 * math.exp(hs[3] ** 2.2 * math.log(POND_RMAX / 70.0))
+    if b == B_SWAMP:
+        r *= 1.4
+    if b == B_MOUNT:
+        r *= 1.8
+    ang = np.linspace(0, 2 * np.pi, 28, endpoint=False)
+    rx, rz = cxp + 1.35 * r * np.cos(ang), czp + 1.35 * r * np.sin(ang)
+    rim = base_height(rx, rz)
+    lvl = rim.min() - 0.4
+    rise = rim.max() - lvl
+    steep_ok = 90 + 0.1 * r if b == B_MOUNT else 30 + 0.06 * r     # mountain tarns sit in steep bowls
+    if rise > steep_ok or lvl < 3:
+        return None           # too steep a slope to hold water, or too close to sea level
+    # The uphill side is dug back into a gentle bowl that reaches out until it meets the slope.
+    rho_max = 1.0 + (rise + 1.0) / (0.12 * r)
+    dr, _ = G["rTree"].query([cxp, czp])
+    if dr < r * rho_max * 1.35 + 150:
+        return None           # keep clear of streams
+    return cxp, czp, r, lvl, hs[4], rho_max
+
+
+def add_ponds(X, Z, h, water, tx, tz):
+    x0, z0 = tx * TILE_M, tz * TILE_M
+    ix0 = int((x0 - POND_REACH) // POND_CELL)
+    ix1 = int((x0 + TILE_M + POND_REACH) // POND_CELL)
+    iz0 = int((z0 - POND_REACH) // POND_CELL)
+    iz1 = int((z0 + TILE_M + POND_REACH) // POND_CELL)
+    N = TILE_Q + 1
+    for iz in range(iz0, iz1 + 1):
+        for ix in range(ix0, ix1 + 1):
+            pd = pond_at(ix, iz)
+            if pd is None:
+                continue
+            cxp, czp, r, lvl, seed, rho_max = pd
+            reach = r * rho_max * 1.35
+            i0 = max(0, int((cxp - reach - x0) // SPACING))
+            i1 = min(N, int((cxp + reach - x0) // SPACING) + 2)
+            j0 = max(0, int((czp - reach - z0) // SPACING))
+            j1 = min(N, int((czp + reach - z0) // SPACING) + 2)
+            if i0 >= i1 or j0 >= j1:
+                continue
+            xs, zs = X[j0:j1, i0:i1], Z[j0:j1, i0:i1]
+            # Irregular outline: the radius wobbles with position.
+            wob = 1 + 0.32 * fbm(xs, zs, max(r * 1.6, 150), 3, 61 + int(seed * 1000))
+            rho = np.hypot(xs - cxp, zs - czp) / (r * wob)
+            depth = 1.2 + r / 55
+            bed = lvl - depth * np.clip(1 - rho * rho, 0, 1) - 0.15
+            dd = np.maximum(rho - 1, 0) * r
+            bank = lvl + 0.25 + dd * 0.05 + dd * dd * (0.07 / (r * (rho_max - 1)))   # flat shore, steeper back
+            hh = h[j0:j1, i0:i1]
+            carved = np.where(rho < 1, np.minimum(hh, bed), np.minimum(hh, bank))
+            hh = np.where(rho < rho_max, carved, hh)
+            h[j0:j1, i0:i1] = hh
+            wet = (rho < 1.1) & (hh < lvl)
+            water[j0:j1, i0:i1] = np.where(wet, np.maximum(water[j0:j1, i0:i1], lvl), water[j0:j1, i0:i1])
+    return h, water
+
+
 def build_tile(tx, tz):
     i = np.arange(TILE_Q + 1) * SPACING
     X, Z = np.meshgrid(tx * TILE_M + i, tz * TILE_M + i)
@@ -367,6 +595,8 @@ def build_tile(tx, tz):
         pool = (sw > 0.5) & (h < lvl)
         water = np.where(pool, lvl, water)
 
+    h, water = add_ponds(X, Z, h, water, tx, tz)
+
     # Lakes.
     rn, cn = nearest_cell(X, Z)
     lab = G["lakelab"][rn, cn]
@@ -382,23 +612,35 @@ def build_tile(tx, tz):
     seg = G["rB"].get(tz * TILES + tx)
     if seg is not None:
         V, L, W, S = G["rV"], G["rL"], G["rW"], G["rS"]
-        P = np.stack([X.ravel(), Z.ravel()], 1)
-        best = np.full(len(P), 1e18)
-        lvl = np.zeros(len(P))
-        wid = np.zeros(len(P))
+        x0, z0 = tx * TILE_M, tz * TILE_M
+        N = TILE_Q + 1
+        best = np.full((N, N), 1e18)
+        lvl = np.zeros((N, N))
+        wid = np.full((N, N), -1e9)
         for s in seg:
             a, b = S[s]
             pa, pb = V[a], V[b]
+            reach = max(W[a], W[b]) + 420
+            i0 = max(0, int((min(pa[0], pb[0]) - reach - x0) // SPACING))
+            i1 = min(N, int((max(pa[0], pb[0]) + reach - x0) // SPACING) + 2)
+            j0 = max(0, int((min(pa[1], pb[1]) - reach - z0) // SPACING))
+            j1 = min(N, int((max(pa[1], pb[1]) + reach - z0) // SPACING) + 2)
+            if i0 >= i1 or j0 >= j1:
+                continue
+            px = X[j0:j1, i0:i1] - pa[0]
+            pz = Z[j0:j1, i0:i1] - pa[1]
             ab = pb - pa
-            t = np.clip(((P - pa) @ ab) / max(ab @ ab, 1e-9), 0, 1)
-            d2 = ((P - (pa + t[:, None] * ab)) ** 2).sum(1)
-            m = d2 < best
-            best[m] = d2[m]
-            lvl[m] = (L[a] + t[m] * (L[b] - L[a]))
-            wid[m] = (W[a] + t[m] * (W[b] - W[a]))
-        d = np.sqrt(best).reshape(h.shape)
-        lvl = lvl.reshape(h.shape)
-        wid = wid.reshape(h.shape)
+            t = np.clip((px * ab[0] + pz * ab[1]) / max(ab @ ab, 1e-9), 0, 1)
+            d2 = (px - t * ab[0]) ** 2 + (pz - t * ab[1]) ** 2
+            w_ = W[a] + t * (W[b] - W[a])
+            # Nearest channel wins, measured from its bank, so a creek never cuts into a river.
+            cur = best[j0:j1, i0:i1]
+            m = (np.sqrt(d2) - w_) < (np.sqrt(cur) - wid[j0:j1, i0:i1])
+            cur[m] = d2[m]
+            lvl[j0:j1, i0:i1][m] = (L[a] + t[m] * (L[b] - L[a]))
+            wid[j0:j1, i0:i1][m] = w_[m]
+        d = np.sqrt(best)
+        wid = np.where(wid < -1e8, 0, wid)
         near = d < wid + 400
         depth = 1.6 + wid / 28
         bed = lvl - depth * (1 - np.clip(d / np.maximum(wid, 1), 0, 1) ** 2)
