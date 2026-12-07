@@ -1,0 +1,55 @@
+name: Build world data
+
+# Builds the Michigan world pack from public elevation and water data and publishes it
+# as the "world-v1" release, which the app downloads on first launch.
+on:
+  push:
+    branches: [main]
+    paths:
+      - tools/build_world.py
+      - .github/workflows/world.yml
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  world:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install tools
+        run: pip install numpy pillow scipy rasterio geopandas pyogrio pyproj shapely
+
+      - name: Download USGS hydrography (NHD) for Michigan
+        run: |
+          mkdir -p /tmp/work
+          curl -sSfL -o /tmp/work/NHD_MI.zip \
+            https://prd-tnm.s3.amazonaws.com/StagedProducts/Hydrography/NHD/State/GPKG/NHD_H_Michigan_State_GPKG.zip
+
+      - name: Build the world pack
+        run: |
+          mkdir -p out
+          python3 tools/build_world.py --work /tmp/work --nhd /tmp/work/NHD_MI.zip out/michigan-v1.mwp
+          ls -la out
+
+      - name: Publish
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: world-v1
+          name: World data v1 (Michigan)
+          body: |
+            Michigan world pack: 30 m elevation (AWS Terrain Tiles: USGS 3DEP / SRTM), the Great Lakes,
+            and USGS NHD lakes and named rivers. Built by tools/build_world.py.
+            The game downloads this automatically on first launch.
+          files: |
+            out/michigan-v1.mwp
+            out/michigan-v1_preview.png
+          prerelease: true
+          make_latest: false

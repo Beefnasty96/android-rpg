@@ -1,8 +1,13 @@
 name: Build Android app
 
+# Every branch gets built (so work in progress is checked and downloadable as an
+# artifact), but only main publishes a Release for installing on the phones.
 on:
   push:
-    branches: [main]
+    branches: ["**"]
+    paths-ignore:
+      - tools/build_world.py
+      - .github/workflows/world.yml
   workflow_dispatch:
 
 permissions:
@@ -34,6 +39,7 @@ jobs:
           path: out/*.apk
 
       - name: Publish to Releases (download this on your phone)
+        if: github.ref == 'refs/heads/main'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: build-${{ github.run_number }}
