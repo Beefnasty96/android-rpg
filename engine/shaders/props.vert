@@ -6,7 +6,7 @@ layout(location = 0) in vec3 inPos;
 layout(location = 1) in vec4 inNormal;  // snorm: xyz normal, w ambient occlusion
 layout(location = 2) in vec4 inColor;   // unorm: rgb sRGB colour, a texture layer / 255
 // Per-instance
-layout(location = 3) in vec3 iPos;
+layout(location = 3) in vec3 iPos;      // relative to the cell corner (y absolute)
 layout(location = 4) in vec2 iRotScale;
 layout(location = 5) in vec4 iTint;     // unorm, 0.5 = 1.0
 layout(location = 6) in vec4 iExtra;    // x wind, y draw distance / 4080 m
@@ -22,7 +22,8 @@ layout(location = 7) flat out float vLayer;
 
 void main() {
     float range = iExtra.y * 4080.0;
-    float dist = length(iPos.xz - pc.camPos.xz);
+    vec3 rel = iPos + pc.offsetTime.xyz;  // camera-relative instance position
+    float dist = length(rel.xz);
     // Grow in from nothing near the draw distance instead of popping.
     float fade = 1.0 - smoothstep(range * 0.8, range, dist);
     float s = iRotScale.y * fade;
@@ -31,9 +32,10 @@ void main() {
     vec3 lp = inPos * s;
     // Wind: the top sways more than the bottom.
     float h = max(inPos.y, 0.0) * 0.08;
-    float phase = pc.params.x * 1.6 + iPos.x * 0.07 + iPos.z * 0.05;
+    vec2 wpos = iPos.xz + pc.texOrigin.xy;
+    float phase = pc.offsetTime.w * 1.6 + wpos.x * 0.07 + wpos.y * 0.05;
     vec2 sway = vec2(sin(phase), cos(phase * 0.8)) * (iExtra.x * h * h * 0.35);
-    vec3 wp = vec3(c * lp.x - sn * lp.z, lp.y, sn * lp.x + c * lp.z) + iPos;
+    vec3 wp = vec3(c * lp.x - sn * lp.z, lp.y, sn * lp.x + c * lp.z) + rel;
     wp.xz += sway;
 
     vWorld = wp;

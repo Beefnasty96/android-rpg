@@ -43,6 +43,8 @@ installs from your browser if Android asks. New builds install over the old one.
 ## Developer notes
 
 - Shaders: edit `engine/shaders/*`, then run `tools/compile_shaders.sh` (needs glslangValidator).
-- Terrain: `python3 tools/make_tile.py app/src/main/assets/terrain/sleeping_bear.mtl`.
+- World data: `python3 tools/build_world.py --work /tmp/w --nhd NHD_H_Michigan_State_GPKG.zip michigan-v1.mwp`
+  builds the whole-state pack. The "Build world data" workflow does this on GitHub and publishes
+  the `world-v1` release, which the app downloads on first launch.
 - Screenshots without a GPU: build `desktop/` with CMake and run
-  `rpg_screenshot <tile.mtl> <out_prefix>` with a Vulkan driver such as lavapipe.
+  `rpg_screenshot <michigan-v1.mwp> <out_prefix>` with a Vulkan driver such as lavapipe.

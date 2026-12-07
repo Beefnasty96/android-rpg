@@ -14,6 +14,16 @@ float valueNoise(vec2 p) {
                mix(hash12(i + vec2(0, 1)), hash12(i + vec2(1, 1)), u.x), u.y);
 }
 
+// Value noise that repeats every `period` lattice cells, for patterns that must match up
+// across tile edges (tile-local coordinates restart at 0 on each tile).
+float valueNoiseP(vec2 p, float period) {
+    vec2 i = floor(p), f = fract(p);
+    vec2 u = f * f * (3.0 - 2.0 * f);
+    vec2 i0 = mod(i, period), i1 = mod(i + 1.0, period);
+    return mix(mix(hash12(i0), hash12(vec2(i1.x, i0.y)), u.x),
+               mix(hash12(vec2(i0.x, i1.y)), hash12(i1), u.x), u.y);
+}
+
 float fbm(vec2 p) {
     float s = 0.0, a = 0.5;
     for (int i = 0; i < 4; ++i) { s += a * valueNoise(p); p = p * 2.03 + 17.1; a *= 0.5; }

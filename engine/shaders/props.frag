@@ -27,13 +27,13 @@ void main() {
     vec3 base = t * 2.0 * vColor * tint;
     if (vLayer == TEX_ROCK) base = t * vColor * tint;  // the rock texture is already coloured
 
-    vec3 l = normalize(pc.sunDir.xyz);
+    vec3 l = normalize(pc.sunFogStart.xyz);
     float ndl = dot(n, l);
     // Leaves let some light through: soft "wrap" lighting instead of a hard terminator.
     float diff = foliage ? clamp(ndl * 0.6 + 0.4, 0.0, 1.0) : max(ndl, 0.0);
     float ao = mix(0.35, 1.0, vAO);
     vec3 lit = base * (kSunColor * diff * mix(0.6, 1.0, ao) + kSkyAmbient * (0.55 + 0.45 * n.y) * ao);
 
-    float dist = length(vWorld - pc.camPos.xyz);
-    outColor = vec4(mix(lit, pc.fogColor.rgb, fogFactor(dist, pc.params.y, pc.params.z)), 1.0);
+    float dist = length(vWorld);
+    outColor = vec4(mix(lit, pc.fogColorEnd.rgb, fogFactor(dist, pc.sunFogStart.w, pc.fogColorEnd.w)), 1.0);
 }

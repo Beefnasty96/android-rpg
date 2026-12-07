@@ -1,5 +1,7 @@
 // Game state shared by all platforms: the world, the player, and the camera.
 #pragma once
+#include <string>
+
 #include "input.h"
 #include "vecmath.h"
 #include "renderer.h"
@@ -9,7 +11,7 @@
 namespace rpg {
 
 struct Player {
-    Vec3 pos;           // feet position
+    DVec3 pos;          // feet position, world metres (see terrain.h)
     float yaw = 0;      // 0 = north, +east
     float pitch = 0;    // + looks up
     float vy = 0;       // vertical velocity
@@ -19,18 +21,26 @@ struct Player {
 
 class Game {
 public:
-    bool init(const uint8_t* terrainData, size_t size);
+    // packPath: the Michigan world pack (.mwp).
+    bool init(const std::string& packPath);
     void update(float dt, const InputState& in);
     FrameInfo frame(float aspect) const;
 
     const Terrain& terrain() const { return terrain_; }
+    Terrain& terrain() { return terrain_; }
     Vegetation& vegetation() { return vegetation_; }
     Player& player() { return player_; }
+    DVec3 spawnPoint() const { return spawn_; }
+    float spawnYaw() const { return spawnYaw_; }
 
 private:
+    DVec3 findSpawn(const DVec3& near);
+
     Terrain terrain_;
     Vegetation vegetation_;
     Player player_;
+    DVec3 spawn_;
+    float spawnYaw_ = 0;
     float time_ = 0;
 };
 

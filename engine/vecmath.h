@@ -14,6 +14,17 @@ struct Vec3 {
     Vec3& operator+=(const Vec3& o) { x += o.x; y += o.y; z += o.z; return *this; }
 };
 
+// Double-precision position, used for world coordinates (the world is ~700 km across,
+// more than a float can hold to the centimetre). Rendering works relative to the camera.
+struct DVec3 {
+    double x = 0, y = 0, z = 0;
+    DVec3() = default;
+    DVec3(double x_, double y_, double z_) : x(x_), y(y_), z(z_) {}
+    DVec3 operator+(const DVec3& o) const { return {x + o.x, y + o.y, z + o.z}; }
+    DVec3 operator-(const DVec3& o) const { return {x - o.x, y - o.y, z - o.z}; }
+    Vec3 toVec3() const { return {(float)x, (float)y, (float)z}; }
+};
+
 inline float dot(const Vec3& a, const Vec3& b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
 inline Vec3 cross(const Vec3& a, const Vec3& b) {
     return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};

@@ -22,11 +22,46 @@ Vec3 srgb(float r, float g, float b) {
 }
 }  // namespace
 
-bool Game::init(const uint8_t* data, size_t size) {
-    if (!terrain_.load(data, size)) return false;
+// The pack's spawn is a rough location. Pick the highest dry spot within ~2 km of it
+// that still has water within ~600 m: a bluff with a view, like the dunes over Lake Michigan.
+DVec3 Game::findSpawn(const DVec3& near) {
+    DVec3 best = near;
+    float bestScore = -1e9f;
+    const double step = 30.0;
+    for (int j = -70; j <= 70; ++j)
+        for (int i = -70; i <= 70; ++i) {
+            double x = near.x + i * step, z = near.z + j * step;
+            if (!terrain_.isLoaded(x, z)) continue;
+            float h = terrain_.heightAt(x, z);
+            if (terrain_.waterAt(x, z) > h - 1.0f || terrain_.slopeAt(x, z) > 0.2f) continue;
+            int view = -1;
+            for (int k = 0; k < 8 && view < 0; ++k) {
+                double a = k * kPi / 4;
+                if (terrain_.waterAt(x + std::cos(a) * 600, z + std::sin(a) * 600) > -1e8f) view = k;
+            }
+            if (view < 0) continue;
+            float score = h - 0.002f * (float)std::hypot(x - near.x, z - near.z);
+            if (score > bestScore) {
+                bestScore = score;
+                best = DVec3{x, h, z};
+                // Face the water (yaw 0 looks towards -z, +yaw turns towards +x).
+                double a = view * kPi / 4;
+                spawnYaw_ = (float)std::atan2(std::cos(a), -std::sin(a));
+            }
+        }
+    return best;
+}
+
+bool Game::init(const std::string& packPath) {
+    if (!terrain_.open(packPath)) return false;
     vegetation_.init(&terrain_);
-    player_.pos = terrain_.spawn();
-    player_.yaw = terrain_.spawnYaw();
+    DVec3 s = terrain_.spawn();
+    spawnYaw_ = terrain_.spawnYaw();
+    terrain_.ensureLoaded(s.x, s.z);
+    terrain_.update(s.x, s.z);
+    spawn_ = findSpawn(s);
+    player_.pos = spawn_;
+    player_.yaw = spawnYaw_;
     player_.pitch = -0.05f;
     return true;
 }
@@ -53,12 +88,15 @@ void Game::update(float dt, const InputState& in) {
                 : in.sprint ? kSprintSpeed : kWalkSpeed;
     if (in.travel && p.swimming) speed = kTravelSpeed;
     Vec3 move = (fwd * my + right * mx) * (speed * dt);
-    Vec3 next = p.pos + move;
+    DVec3 next = p.pos + DVec3{move.x, 0.0, move.z};
 
     // Keep inside the map.
-    float ex = terrain_.halfExtentX() - 1, ez = terrain_.halfExtentZ() - 1;
-    next.x = std::clamp(next.x, -ex, ex);
-    next.z = std::clamp(next.z, -ez, ez);
+    next.x = std::clamp(next.x, 1.0, terrain_.sizeX() - 1.0);
+    next.z = std::clamp(next.z, 1.0, terrain_.sizeZ() - 1.0);
+
+    // Stream terrain around the player; the tile underfoot must be ready right away.
+    terrain_.update(next.x, next.z);
+    terrain_.ensureLoaded(next.x, next.z);
 
     // Tree trunks and big rocks block walking (travel mode flies straight through).
     if (!in.travel) vegetation_.collide(next.x, next.z, kPlayerRadius);
@@ -66,7 +104,7 @@ void Game::update(float dt, const InputState& in) {
     // Very steep slopes block walking (but not travel mode).
     float ground = terrain_.heightAt(next.x, next.z);
     float curGround = terrain_.heightAt(p.pos.x, p.pos.z);
-    float horiz = length(Vec3{next.x - p.pos.x, 0, next.z - p.pos.z});
+    float horiz = (float)std::hypot(next.x - p.pos.x, next.z - p.pos.z);
     if (!in.travel && p.onGround && horiz > 1e-4f && (ground - curGround) / horiz > 1.6f) {
         next.x = p.pos.x;
         next.z = p.pos.z;
@@ -107,11 +145,12 @@ void Game::update(float dt, const InputState& in) {
 
 FrameInfo Game::frame(float aspect) const {
     FrameInfo f;
-    Vec3 eye = player_.pos + Vec3{0, kEyeHeight, 0};
-    Mat4 view = viewFromYawPitch(eye, player_.yaw, player_.pitch);
+    // Rendering is camera-relative: the view matrix puts the camera at the origin and
+    // every draw adds its own offset from the camera (computed in double precision).
+    f.camWorld = player_.pos + DVec3{0, kEyeHeight, 0};
+    Mat4 view = viewFromYawPitch(Vec3{0, 0, 0}, player_.yaw, player_.pitch);
     Mat4 proj = perspectiveReverseZ(70.0f * kPi / 180.0f, aspect, 0.1f);
     f.viewProj = proj * view;
-    f.camPos = eye;
     // Late-afternoon sun from the south-west, over Lake Michigan.
     f.sunDir = normalize(Vec3{-0.55f, 0.42f, 0.45f});
     f.fogColor = srgb(0.66f, 0.71f, 0.76f);

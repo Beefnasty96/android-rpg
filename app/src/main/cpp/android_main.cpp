@@ -9,7 +9,10 @@
 #include <algorithm>
 #include <cmath>
 #include <ctime>
+#include <string>
 #include <vector>
+
+#include <unistd.h>
 
 #include "game.h"
 #include "log.h"
@@ -21,6 +24,7 @@ using namespace rpg;
 namespace {
 
 constexpr int kFramesInFlight = 2;
+constexpr const char* kWorldFile = "michigan-v1.mwp";  // keep in sync with GameActivity.java
 constexpr uint32_t kMaxRenderHeight = 1080;  // render below native res; Android upscales
 
 double nowSeconds() {
@@ -66,6 +70,7 @@ struct App {
     bool rendererReady = false;
     Game game;
     bool gameReady = false;
+    double nextWorldCheck = 0;
     bool focused = false;
     double lastTime = 0;
 
@@ -220,19 +225,6 @@ void onWindowCreated(App& a) {
         a.deviceReady = true;
     }
 
-    if (!a.gameReady) {
-        AAsset* asset = AAssetManager_open(a.android->activity->assetManager,
-                                           "terrain/sleeping_bear.mtl", AASSET_MODE_BUFFER);
-        if (!asset) {
-            LOGE("Missing terrain asset");
-            std::abort();
-        }
-        const uint8_t* data = (const uint8_t*)AAsset_getBuffer(asset);
-        size_t size = (size_t)AAsset_getLength(asset);
-        a.gameReady = a.game.init(data, size);
-        AAsset_close(asset);
-        if (!a.gameReady) std::abort();
-    }
     createSwapchain(a);
     a.lastTime = nowSeconds();
 }
@@ -243,6 +235,27 @@ void onWindowDestroyed(App& a) {
         vkDestroySurfaceKHR(a.ctx.instance, a.surface, nullptr);
         a.surface = VK_NULL_HANDLE;
     }
+}
+
+// The world pack is downloaded by GameActivity.java into the app's external files folder.
+// Until it is there, the game shows just the sky.
+void tryLoadWorld(App& a) {
+    double now = nowSeconds();
+    if (a.gameReady || now < a.nextWorldCheck) return;
+    a.nextWorldCheck = now + 0.5;
+    const char* dir = a.android->activity->externalDataPath;
+    if (!dir) return;
+    std::string path = std::string(dir) + "/" + kWorldFile;
+    if (access(path.c_str(), R_OK) != 0) return;
+    LOGI("Loading world %s", path.c_str());
+    if (!a.game.init(path)) {
+        LOGE("World pack failed to load");
+        a.nextWorldCheck = now + 5.0;
+        return;
+    }
+    a.gameReady = true;
+    if (a.rendererReady) a.renderer.uploadTerrain(a.game.terrain(), &a.game.vegetation());
+    a.lastTime = nowSeconds();
 }
 
 void drawFrame(App& a) {
@@ -277,7 +290,12 @@ void drawFrame(App& a) {
     in.jump = a.jumpQueued;
     in.sprint = a.padSprint || a.padTriggerSprint || std::hypot(a.stickX, a.stickY) > 0.95f;
     in.travel = a.padTravel || a.padTriggerTravel;
-    a.game.update(dt, in);
+    tryLoadWorld(a);
+    if (a.gameReady) {
+        a.game.update(dt, in);
+    } else {
+        a.game.player().yaw += 0.08f * std::min(dt, 0.1f);  // slowly pan the sky while waiting
+    }
     a.jumpQueued = false;
     a.input.lookDeltaYaw = 0;
     a.input.lookDeltaPitch = 0;

@@ -47,10 +47,10 @@ struct PropCell {
     int cx = 0, cz = 0;
     // Sorted by type, then by sub-block. Range of (type t, sub-block b) is
     // [ranges[t * kPropSubBlockCount + b], ranges[t * kPropSubBlockCount + b + 1]).
-    std::vector<PropInstance> instances;
+    std::vector<PropInstance> instances;  // positions relative to the cell corner (y absolute)
     uint32_t ranges[kPropTypeCount * kPropSubBlockCount + 1] = {};
-    Vec3 boundsMin, boundsMax;
-    std::vector<float> colliders;  // x, z, radius triples (tree trunks and big rocks)
+    Vec3 boundsMin, boundsMax;  // relative to the cell corner
+    std::vector<float> colliders;  // x, z, radius triples, cell-relative (trunks and big rocks)
     uint64_t lastUse = 0;
 
     uint32_t typeBegin(uint32_t t) const { return ranges[t * kPropSubBlockCount]; }
@@ -65,16 +65,19 @@ public:
     int cellsX() const { return cellsX_; }
     int cellsZ() const { return cellsZ_; }
     // World-space x/z of a cell's minimum corner.
-    float cellOriginX(int cx) const;
-    float cellOriginZ(int cz) const;
+    double cellOriginX(int cx) const;
+    double cellOriginZ(int cz) const;
     // Largest number of instances a cell can hold.
     uint32_t maxPerCell() const { return maxPerCell_; }
 
-    // Returns the cell's props, generating them the first time.
+    // Whether a cell can be generated now (its terrain tile is loaded).
+    bool cellReady(int cx, int cz) const;
+    // Returns the cell's props, generating them the first time. Cells whose terrain isn't
+    // loaded yet come back empty and are not cached.
     const PropCell& cell(int cx, int cz);
 
     // Pushes a walker of the given radius out of tree trunks and boulders.
-    void collide(float& x, float& z, float radius);
+    void collide(double& x, double& z, float radius);
 
     // Draw distance in meters per type.
     static float drawDistance(PropType t);

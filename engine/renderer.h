@@ -13,8 +13,8 @@
 namespace rpg {
 
 struct FrameInfo {
-    Mat4 viewProj;
-    Vec3 camPos;
+    Mat4 viewProj;     // view-projection with the camera at the origin
+    DVec3 camWorld;    // camera position in world coordinates
     Vec3 sunDir;
     Vec3 fogColor;     // linear
     Vec3 zenithColor;  // linear
@@ -34,8 +34,9 @@ public:
     // finalColorLayout: PRESENT_SRC_KHR for swapchains, TRANSFER_SRC_OPTIMAL for screenshots.
     void init(VkContext* ctx, VkFormat colorFormat, VkFormat depthFormat,
               VkImageLayout finalColorLayout);
-    // vegetation may be null (no trees). The renderer pulls prop cells from it as the
-    // camera moves, so it must outlive the renderer or be re-uploaded.
+    // Connects the streaming terrain (and optional vegetation). The renderer mirrors the
+    // terrain's resident tiles on the GPU every frame, so both must outlive the renderer
+    // or be re-uploaded.
     void uploadTerrain(const Terrain& terrain, Vegetation* vegetation = nullptr);
     void destroy();
 
@@ -43,12 +44,17 @@ public:
     // Records the full frame: begins and ends the render pass on the given framebuffer.
     void record(VkCommandBuffer cmd, VkFramebuffer fb, VkExtent2D extent, const FrameInfo& f);
     const RenderStats& stats() const { return stats_; }
+    // Makes the next record() upload every resident tile and prop cell at once instead of
+    // spreading them over frames (used for screenshots).
+    void loadEverythingNextFrame() { loadAll_ = true; }
 
 private:
     void createRenderPass(VkImageLayout finalLayout);
     void createTextures();
     void createPropMeshes();
-    void updatePropCells(const Vec3& camPos);
+    void updatePropCells(const DVec3& camWorld);
+    void syncTiles(bool all);
+    void retire(Buffer& b);
     void drawProps(VkCommandBuffer cmd, const FrameInfo& f);
     void createPipelines();
     VkPipeline makePipeline(const uint32_t* vs, size_t vsSize, const uint32_t* fs, size_t fsSize,
@@ -89,12 +95,24 @@ private:
     std::vector<FreeSlot> freeSlots_;
     Vegetation* vegetation_ = nullptr;
     uint64_t frame_ = 0;
+    bool loadAll_ = false;
 
-    Buffer terrainVB_, terrainIB_, waterVB_, waterIB_;
+    // Terrain: one shared LOD index buffer, and per-tile vertex / water buffers.
+    Buffer terrainIB_;
     struct Lod { uint32_t firstIndex, indexCount; };
     std::vector<Lod> lods_;
-    std::vector<TerrainChunk> chunks_;
-    uint32_t waterIndexCount_ = 0;
+    const Terrain* terrain_ = nullptr;
+    struct GpuTile {
+        int key = 0;
+        uint64_t id = 0;
+        DVec3 origin;
+        std::vector<TerrainChunk> chunks;
+        Buffer vb, wvb, wib;
+        uint32_t waterIndexCount = 0;
+    };
+    std::vector<GpuTile> gpuTiles_;
+    struct Retired { Buffer buffer; uint64_t frame; };
+    std::vector<Retired> retired_;
     RenderStats stats_;
 };
 

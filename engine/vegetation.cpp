@@ -268,21 +268,29 @@ void Vegetation::init(const Terrain* terrain) {
     terrain_ = terrain;
     cache_.clear();
     cellSize_ = kCellSamples * terrain->spacing();
-    cellsX_ = (terrain->width() - 1 + kCellSamples - 1) / kCellSamples;
-    cellsZ_ = (terrain->height() - 1 + kCellSamples - 1) / kCellSamples;
+    cellsX_ = (int)std::lround(terrain->sizeX() / cellSize_);
+    cellsZ_ = (int)std::lround(terrain->sizeZ() / cellSize_);
     perSide_ = (int)std::ceil(cellSize_ / kGridStep);
     gridStep_ = cellSize_ / perSide_;
     // At most one tree-or-bush per candidate, plus rocks (capped at a quarter).
     maxPerCell_ = (uint32_t)(perSide_ * perSide_ + perSide_ * perSide_ / 4);
 }
 
-float Vegetation::cellOriginX(int cx) const { return cx * cellSize_ - terrain_->halfExtentX(); }
-float Vegetation::cellOriginZ(int cz) const { return cz * cellSize_ - terrain_->halfExtentZ(); }
+double Vegetation::cellOriginX(int cx) const { return cx * (double)cellSize_; }
+double Vegetation::cellOriginZ(int cz) const { return cz * (double)cellSize_; }
+
+bool Vegetation::cellReady(int cx, int cz) const {
+    return terrain_->isLoaded(cellOriginX(cx) + cellSize_ * 0.5, cellOriginZ(cz) + cellSize_ * 0.5);
+}
 
 const PropCell& Vegetation::cell(int cx, int cz) {
     int key = cz * cellsX_ + cx;
     auto it = cache_.find(key);
     if (it == cache_.end()) {
+        if (!cellReady(cx, cz)) {
+            static PropCell empty;
+            return empty;
+        }
         if (cache_.size() >= kMaxCachedCells) evict();
         PropCell c;
         c.cx = cx;
@@ -305,8 +313,11 @@ void Vegetation::evict() {
 
 void Vegetation::generate(PropCell& c) const {
     const Terrain& t = *terrain_;
-    float ox = cellOriginX(c.cx), oz = cellOriginZ(c.cz);
-    float maxX = t.halfExtentX(), maxZ = t.halfExtentZ();
+    // Placement works in cell-relative floats; terrain queries add the cell's world corner.
+    const double wox = cellOriginX(c.cx), woz = cellOriginZ(c.cz);
+    const float ox = 0, oz = 0;
+    const float maxX = (float)(t.sizeX() - wox), maxZ = (float)(t.sizeZ() - woz);
+    auto heightAt = [&](float x, float z) { return t.heightAt(wox + x, woz + z); };
     float subSize = cellSize_ / kPropSubBlocks;
 
     struct Placed { PropInstance inst; uint32_t bucket; };
@@ -322,11 +333,11 @@ void Vegetation::generate(PropCell& c) const {
             float x = ox + (i + 0.1f + 0.8f * hash01(gx, gz, 1u)) * gridStep_;
             float z = oz + (j + 0.1f + 0.8f * hash01(gx, gz, 2u)) * gridStep_;
             if (x > maxX - 1 || z > maxZ - 1) continue;
-            float h = t.heightAt(x, z);
-            if (t.waterAt(x, z) > h - 0.4f) continue;  // in or at the edge of water
-            float slope = t.slopeAt(x, z);
-            float sand = t.sandAt(x, z);
-            Biome b = biomeAt(x, z, slope, sand, h);
+            float h = heightAt(x, z);
+            if (t.waterAt(wox + x, woz + z) > h - 0.4f) continue;  // in or at the edge of water
+            float slope = t.slopeAt(wox + x, woz + z);
+            float sand = t.sandAt(wox + x, woz + z);
+            Biome b = biomeAt((float)(wox + x), (float)(woz + z), slope, sand, h);
             float snow = smoothstepf(kSnowLine - 40.0f, kSnowLine + 60.0f, h);
 
             float rTree = hash01(gx, gz, 3u);
@@ -389,7 +400,7 @@ void Vegetation::generate(PropCell& c) const {
                 float rz = z + (hash01(gx, gz, 15u) - 0.5f) * gridStep_ * 0.6f;
                 rx = std::min(rx, maxX - 1);
                 rz = std::min(rz, maxZ - 1);
-                r.pos[0] = rx; r.pos[1] = t.heightAt(rx, rz) - 0.2f * r.scale; r.pos[2] = rz;
+                r.pos[0] = rx; r.pos[1] = heightAt(rx, rz) - 0.2f * r.scale; r.pos[2] = rz;
                 float shade = 0.85f + 0.3f * hash01(gx, gz, 16u);
                 r.tint[0] = r.tint[1] = r.tint[2] = (uint8_t)(shade * 128);
                 r.extra[0] = 0;
@@ -418,11 +429,11 @@ void Vegetation::generate(PropCell& c) const {
     c.boundsMax = Vec3{ox + cellSize_ + 6, maxY, oz + cellSize_ + 6};
 }
 
-void Vegetation::collide(float& x, float& z, float radius) {
+void Vegetation::collide(double& wx, double& wz, float radius) {
     if (!terrain_) return;
-    int cx = (int)std::floor((x + terrain_->halfExtentX()) / cellSize_);
-    int cz = (int)std::floor((z + terrain_->halfExtentZ()) / cellSize_);
-    float lx = x - cellOriginX(cx), lz = z - cellOriginZ(cz);
+    int cx = (int)std::floor(wx / cellSize_);
+    int cz = (int)std::floor(wz / cellSize_);
+    float lx = (float)(wx - cellOriginX(cx)), lz = (float)(wz - cellOriginZ(cz));
     const float margin = 4.0f;  // biggest collider + walker radius
     for (int dz = -1; dz <= 1; ++dz)
         for (int dx = -1; dx <= 1; ++dx) {
@@ -433,6 +444,10 @@ void Vegetation::collide(float& x, float& z, float radius) {
             int nx = cx + dx, nz = cz + dz;
             if (nx < 0 || nz < 0 || nx >= cellsX_ || nz >= cellsZ_) continue;
             const PropCell& c = cell(nx, nz);
+            // Work in this cell's local frame.
+            const double cox = cellOriginX(nx), coz = cellOriginZ(nz);
+            float x = (float)(wx - cox), z = (float)(wz - coz);
+            bool moved = false;
             for (size_t i = 0; i < c.colliders.size(); i += 3) {
                 float ex = x - c.colliders[i], ez = z - c.colliders[i + 1];
                 float r = c.colliders[i + 2] + radius;
@@ -442,6 +457,11 @@ void Vegetation::collide(float& x, float& z, float radius) {
                 if (d < 1e-4f) { ex = 1; ez = 0; d = 1; }
                 x = c.colliders[i] + ex / d * r;
                 z = c.colliders[i + 1] + ez / d * r;
+                moved = true;
+            }
+            if (moved) {
+                wx = cox + x;
+                wz = coz + z;
             }
         }
 }

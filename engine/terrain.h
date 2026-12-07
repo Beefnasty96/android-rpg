@@ -1,73 +1,121 @@
-// Heightfield terrain built from real elevation data (.mtl files from tools/make_tile.py).
+// Streaming heightfield terrain for the whole Michigan world.
+//
+// The world pack (tools/build_world.py) stores 256 x 256 quad tiles at 30 m spacing
+// (7.68 km per tile). Terrain keeps the tiles around the player in memory, loading new
+// ones on a background thread as the player moves, and builds their render meshes.
+//
+// World coordinates are doubles in metres from the world's north-west corner:
+// x grows east, z grows south, y is height above sea level. Mesh vertices are stored
+// relative to their tile's corner so they stay precise in float.
 #pragma once
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include "vecmath.h"
+#include "world_pack.h"
 
 namespace rpg {
 
-// Terrain is split into square chunks so the renderer can cull and pick a level of detail.
+// Each tile is split into square chunks so the renderer can cull and pick a level of detail.
 constexpr int kChunkQuads = 64;                       // quads per chunk side
 constexpr int kChunkVerts = kChunkQuads + 1;          // 65 vertices per side
 constexpr int kChunkGridVerts = kChunkVerts * kChunkVerts;
 constexpr int kChunkSkirtVerts = 4 * kChunkVerts;     // hides cracks between LODs
 constexpr int kChunkTotalVerts = kChunkGridVerts + kChunkSkirtVerts;
 
+// Texture coordinates in the shaders wrap every kTexturePeriod metres, which equals one
+// tile, so tile-local positions give seamless textures across the whole world.
+constexpr double kTexturePeriod = 7680.0;
+
 struct TerrainVertex {
-    float pos[3];
+    float pos[3];         // x, z relative to the tile corner; y absolute height
     int8_t normal[4];     // xyz = normal (snorm), w = sand amount (snorm 0..127)
     uint8_t material[4];  // unorm: x forest floor, y dry grass, z dirt, w unused (see biome.h)
 };
 
 struct TerrainChunk {
-    Vec3 boundsMin, boundsMax;
-    uint32_t firstVertex;  // into the shared vertex array
+    Vec3 boundsMin, boundsMax;  // tile-local
+    uint32_t firstVertex;       // into the tile's vertex array
 };
 
 struct WaterVertex {
-    float pos[3];
+    float pos[3];  // tile-local, like TerrainVertex
 };
 
-class Terrain {
-public:
-    bool load(const uint8_t* data, size_t size);
-
-    int width() const { return w_; }
-    int height() const { return h_; }
-    float spacing() const { return spacing_; }
-    // World-space extent: x and z both go from -halfExtent to +halfExtent.
-    float halfExtentX() const { return (w_ - 1) * spacing_ * 0.5f; }
-    float halfExtentZ() const { return (h_ - 1) * spacing_ * 0.5f; }
-
-    float heightAt(float x, float z) const;  // bilinear ground height in meters
-    float waterAt(float x, float z) const;   // water surface height, or -1e9 when dry
-    float sandAt(float x, float z) const;    // shoreline sand amount 0..1
-    float slopeAt(float x, float z) const;   // 1 - normal.y: 0 flat, ~0.3 steep
-
-    Vec3 spawn() const { return spawn_; }
-    float spawnYaw() const { return spawnYaw_; }
-
+struct TerrainTile {
+    int tx = 0, tz = 0;
+    DVec3 origin;      // world position of the tile's north-west corner (y = 0)
+    uint64_t id = 0;   // unique per load, so the renderer can tell reloads apart
+    int side = 257;    // samples per side
+    std::vector<float> height, water;
+    std::vector<uint8_t> sand;
     // Mesh data for the renderer.
     std::vector<TerrainVertex> vertices;
     std::vector<TerrainChunk> chunks;
     std::vector<WaterVertex> waterVertices;
     std::vector<uint32_t> waterIndices;
+};
+
+class Terrain {
+public:
+    ~Terrain();
+    bool open(const std::string& packPath);
+
+    float spacing() const { return spacing_; }
+    double tileSize() const { return tileSize_; }
+    int tilesX() const { return tilesX_; }
+    int tilesZ() const { return tilesZ_; }
+    double sizeX() const { return tilesX_ * tileSize_; }
+    double sizeZ() const { return tilesZ_ * tileSize_; }
+
+    // Call once per frame with the player's position: queues nearby tiles for loading,
+    // adds tiles the loader finished, and drops far ones.
+    void update(double x, double z);
+    // Loads the tile under (x, z) right now if it isn't resident yet.
+    void ensureLoaded(double x, double z);
+    bool isLoaded(double x, double z) const;
+
+    float heightAt(double x, double z) const;  // bilinear ground height in metres
+    float waterAt(double x, double z) const;   // water surface height, or -1e9 when dry
+    float sandAt(double x, double z) const;    // shoreline sand amount 0..1
+    float slopeAt(double x, double z) const;   // 1 - normal.y: 0 flat, ~0.3 steep
+
+    DVec3 spawn() const;
+    float spawnYaw() const { return spawnYaw_; }
+
+    const std::unordered_map<int, std::shared_ptr<TerrainTile>>& tiles() const { return tiles_; }
 
 private:
-    float sample(int x, int z) const;
-    float water(int x, int z) const;
-    void buildChunks();
-    void buildWater();
+    int key(int tx, int tz) const { return tz * tilesX_ + tx; }
+    std::shared_ptr<TerrainTile> buildTile(int tx, int tz);
+    const TerrainTile* tileAt(int tx, int tz) const;
+    float sample(int gx, int gz, int layer) const;  // global sample index, 0 = height 1 = water
+    void workerLoop();
 
-    int w_ = 0, h_ = 0;
-    float spacing_ = 1, base_ = 0;
-    std::vector<float> heights_;
-    std::vector<float> water_;  // 0 = dry
-    std::vector<uint8_t> sand_;
-    std::vector<uint8_t> material_;  // 4 bytes per sample, same layout as TerrainVertex
-    Vec3 spawn_;
-    float spawnYaw_ = 0;
+    WorldPack pack_;
+    float spacing_ = 30;
+    double tileSize_ = 7680;
+    int tileQuads_ = 256, tilesX_ = 0, tilesZ_ = 0;
+    float spawnX_ = 0, spawnZ_ = 0, spawnYaw_ = 0;
+    uint64_t nextId_ = 1;  // guarded by mutex_
+
+    std::unordered_map<int, std::shared_ptr<TerrainTile>> tiles_;  // main thread only
+
+    // Background loader.
+    std::thread worker_;
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    std::deque<int> requests_;                         // tile keys, nearest first
+    std::vector<int> pending_;                         // requested or loading
+    std::vector<std::shared_ptr<TerrainTile>> done_;
+    bool quit_ = false;
 };
 
 }  // namespace rpg

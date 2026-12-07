@@ -12,6 +12,7 @@ target_include_directories(native_app_glue PUBLIC ${ANDROID_NDK}/sources/android
 add_library(rpg SHARED
     android_main.cpp
     ${ENGINE}/vk_context.cpp
+    ${ENGINE}/world_pack.cpp
     ${ENGINE}/terrain.cpp
     ${ENGINE}/renderer.cpp
     ${ENGINE}/game.cpp
@@ -21,4 +22,4 @@ target_compile_definitions(rpg PRIVATE VK_USE_PLATFORM_ANDROID_KHR)
 target_compile_options(rpg PRIVATE -Wall -Wno-missing-field-initializers -O2)
 # Keep ANativeActivity_onCreate exported from the glue library.
 set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} -u ANativeActivity_onCreate")
-target_link_libraries(rpg native_app_glue android log vulkan)
+target_link_libraries(rpg native_app_glue android log vulkan z)

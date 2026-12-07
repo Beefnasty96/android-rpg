@@ -1,6 +1,7 @@
 #include "renderer.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 
 #include "log.h"
@@ -18,12 +19,13 @@ namespace rpg {
 
 namespace {
 
+// Must match engine/shaders/scene_pc.glsl.
 struct ScenePC {
-    float viewProj[16];
-    float camPos[4];
-    float sunDir[4];
-    float fogColor[4];
-    float params[4];
+    float viewProj[16];     // camera at the origin
+    float offsetTime[4];    // xyz: draw origin minus camera, w: time
+    float sunFogStart[4];   // xyz: towards the sun, w: fog start
+    float fogColorEnd[4];   // rgb: fog colour, w: fog end
+    float texOrigin[4];     // xy: draw origin x/z modulo the texture period, z: camera height
 };
 struct SkyPC {
     float invViewProj[16];
@@ -35,6 +37,27 @@ struct SkyPC {
 static_assert(sizeof(ScenePC) == 128 && sizeof(SkyPC) == 128, "push constants must fit 128 bytes");
 
 void set4(float* d, const Vec3& v, float w = 0) { d[0] = v.x; d[1] = v.y; d[2] = v.z; d[3] = w; }
+
+ScenePC scenePC(const FrameInfo& f) {
+    ScenePC pc{};
+    std::memcpy(pc.viewProj, f.viewProj.m, 64);
+    set4(pc.sunFogStart, f.sunDir, f.fogStart);
+    set4(pc.fogColorEnd, f.fogColor, f.fogEnd);
+    pc.offsetTime[3] = f.time;
+    pc.texOrigin[2] = (float)f.camWorld.y;
+    return pc;
+}
+
+// Points this draw at a world-space origin: geometry is stored relative to it.
+void setDrawOrigin(ScenePC& pc, const FrameInfo& f, const DVec3& origin) {
+    pc.offsetTime[0] = (float)(origin.x - f.camWorld.x);
+    pc.offsetTime[1] = (float)(origin.y - f.camWorld.y);
+    pc.offsetTime[2] = (float)(origin.z - f.camWorld.z);
+    pc.texOrigin[0] = (float)std::fmod(origin.x, kTexturePeriod);
+    pc.texOrigin[1] = (float)std::fmod(origin.z, kTexturePeriod);
+}
+
+Vec3 add(const Vec3& a, const Vec3& b) { return {a.x + b.x, a.y + b.y, a.z + b.z}; }
 
 struct Plane { float a, b, c, d; };
 
@@ -53,6 +76,8 @@ void extractPlanes(const Mat4& m, Plane out[4]) {
 constexpr uint32_t kPropSlots = 128;      // prop cells resident on the GPU at once
 constexpr int kNewCellsPerFrame = 2;      // spreads generation work over frames
 constexpr uint64_t kSlotReuseDelay = 4;   // frames before a freed slot may be overwritten
+constexpr uint64_t kBufferRetireDelay = 4;  // frames before a dropped tile's buffers are freed
+constexpr int kTileUploadsPerFrame = 1;    // new terrain tiles sent to the GPU per frame
 
 bool boxVisible(const Plane planes[4], const Vec3& mn, const Vec3& mx) {
     for (int i = 0; i < 4; ++i) {
@@ -345,11 +370,16 @@ void Renderer::uploadTerrain(const Terrain& t, Vegetation* vegetation) {
         instanceMapped_ = (uint8_t*)mapped;
         for (uint32_t i = 0; i < kPropSlots; ++i) freeSlots_.push_back({kPropSlots - 1 - i, 0});
     }
-    ctx_->destroyBuffer(terrainVB_);
     ctx_->destroyBuffer(terrainIB_);
-    ctx_->destroyBuffer(waterVB_);
-    ctx_->destroyBuffer(waterIB_);
-    waterIndexCount_ = 0;
+    for (GpuTile& g : gpuTiles_) {
+        ctx_->destroyBuffer(g.vb);
+        ctx_->destroyBuffer(g.wvb);
+        ctx_->destroyBuffer(g.wib);
+    }
+    gpuTiles_.clear();
+    for (Retired& r : retired_) ctx_->destroyBuffer(r.buffer);
+    retired_.clear();
+    terrain_ = nullptr;
 
     // One shared index buffer with four detail levels (every 1st, 2nd, 4th, 8th vertex).
     std::vector<uint16_t> idx;
@@ -380,18 +410,66 @@ void Renderer::uploadTerrain(const Terrain& t, Vegetation* vegetation) {
     }
     terrainIB_ = ctx_->createDeviceBuffer(idx.data(), idx.size() * sizeof(uint16_t),
                                           VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
-    terrainVB_ = ctx_->createDeviceBuffer(t.vertices.data(),
-                                          t.vertices.size() * sizeof(TerrainVertex),
-                                          VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
-    chunks_ = t.chunks;
-    if (!t.waterIndices.empty()) {
-        waterVB_ = ctx_->createDeviceBuffer(t.waterVertices.data(),
-                                            t.waterVertices.size() * sizeof(WaterVertex),
-                                            VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
-        waterIB_ = ctx_->createDeviceBuffer(t.waterIndices.data(),
-                                            t.waterIndices.size() * sizeof(uint32_t),
-                                            VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
-        waterIndexCount_ = (uint32_t)t.waterIndices.size();
+    terrain_ = &t;
+    syncTiles(true);
+}
+
+void Renderer::retire(Buffer& b) {
+    if (b.buffer) retired_.push_back({b, frame_});
+    b = Buffer{};
+}
+
+// Mirrors the terrain's resident tiles on the GPU: uploads new ones (a few per frame so
+// streaming doesn't stall) and retires buffers of tiles the terrain dropped.
+void Renderer::syncTiles(bool all) {
+    const auto& tiles = terrain_->tiles();
+    for (size_t i = 0; i < gpuTiles_.size();) {
+        auto it = tiles.find(gpuTiles_[i].key);
+        if (it == tiles.end() || it->second->id != gpuTiles_[i].id) {
+            retire(gpuTiles_[i].vb);
+            retire(gpuTiles_[i].wvb);
+            retire(gpuTiles_[i].wib);
+            gpuTiles_[i] = std::move(gpuTiles_.back());
+            gpuTiles_.pop_back();
+        } else {
+            ++i;
+        }
+    }
+    int budget = all || gpuTiles_.empty() ? 1 << 30 : kTileUploadsPerFrame;
+    for (const auto& kv : tiles) {
+        if (budget <= 0) break;
+        const TerrainTile& t = *kv.second;
+        bool have = false;
+        for (const GpuTile& g : gpuTiles_) have |= g.id == t.id;
+        if (have) continue;
+        GpuTile g;
+        g.key = kv.first;
+        g.id = t.id;
+        g.origin = t.origin;
+        g.chunks = t.chunks;
+        g.vb = ctx_->createDeviceBuffer(t.vertices.data(), t.vertices.size() * sizeof(TerrainVertex),
+                                        VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+        if (!t.waterIndices.empty()) {
+            g.wvb = ctx_->createDeviceBuffer(t.waterVertices.data(),
+                                             t.waterVertices.size() * sizeof(WaterVertex),
+                                             VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+            g.wib = ctx_->createDeviceBuffer(t.waterIndices.data(),
+                                             t.waterIndices.size() * sizeof(uint32_t),
+                                             VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
+            g.waterIndexCount = (uint32_t)t.waterIndices.size();
+        }
+        gpuTiles_.push_back(std::move(g));
+        --budget;
+    }
+    // Free retired buffers once no frame in flight can still use them.
+    for (size_t i = 0; i < retired_.size();) {
+        if (retired_[i].frame + kBufferRetireDelay <= frame_) {
+            ctx_->destroyBuffer(retired_[i].buffer);
+            retired_[i] = retired_.back();
+            retired_.pop_back();
+        } else {
+            ++i;
+        }
     }
 }
 
@@ -415,7 +493,7 @@ void Renderer::record(VkCommandBuffer cmd, VkFramebuffer fb, VkExtent2D extent, 
     // Sky
     SkyPC sky{};
     std::memcpy(sky.invViewProj, inverse(f.viewProj).m, 64);
-    set4(sky.camPos, f.camPos);
+    set4(sky.camPos, Vec3{0, 0, 0});  // the camera is at the origin
     set4(sky.sunDir, f.sunDir);
     set4(sky.fogColor, f.fogColor);
     set4(sky.zenithColor, f.zenithColor);
@@ -424,66 +502,78 @@ void Renderer::record(VkCommandBuffer cmd, VkFramebuffer fb, VkExtent2D extent, 
                        0, sizeof(sky), &sky);
     vkCmdDraw(cmd, 3, 1, 0, 0);
 
-    ScenePC pc{};
-    std::memcpy(pc.viewProj, f.viewProj.m, 64);
-    set4(pc.camPos, f.camPos);
-    set4(pc.sunDir, f.sunDir);
-    set4(pc.fogColor, f.fogColor);
-    pc.params[0] = f.time;
-    pc.params[1] = f.fogStart;
-    pc.params[2] = f.fogEnd;
+    ScenePC pc = scenePC(f);
 
     stats_ = {};
     ++frame_;
-    if (vegetation_) updatePropCells(f.camPos);
+    if (terrain_) syncTiles(loadAll_);
+    if (vegetation_) updatePropCells(f.camWorld);
+    loadAll_ = false;
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, sceneLayout_, 0, 1, &texSet_, 0,
                             nullptr);
-    if (terrainVB_.buffer) {
+    Plane planes[4];
+    extractPlanes(f.viewProj, planes);
+    const VkShaderStageFlags stages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+    const float maxDist = f.fogEnd + 200.0f;
+    if (!gpuTiles_.empty()) {
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, terrainPipeline_);
-        vkCmdPushConstants(cmd, sceneLayout_,
-                           VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pc), &pc);
-        VkDeviceSize off = 0;
-        vkCmdBindVertexBuffers(cmd, 0, 1, &terrainVB_.buffer, &off);
         vkCmdBindIndexBuffer(cmd, terrainIB_.buffer, 0, VK_INDEX_TYPE_UINT16);
-        Plane planes[4];
-        extractPlanes(f.viewProj, planes);
-        float maxDist = f.fogEnd + 200.0f;
-        for (const TerrainChunk& c : chunks_) {
-            // Distance from the camera to the chunk's box, ignoring height.
-            float dx = std::max({c.boundsMin.x - f.camPos.x, 0.0f, f.camPos.x - c.boundsMax.x});
-            float dz = std::max({c.boundsMin.z - f.camPos.z, 0.0f, f.camPos.z - c.boundsMax.z});
-            float d = std::sqrt(dx * dx + dz * dz);
-            if (d > maxDist || !boxVisible(planes, c.boundsMin, c.boundsMax)) continue;
-            int lod = d < 900 ? 0 : d < 2000 ? 1 : d < 4500 ? 2 : 3;
-            vkCmdDrawIndexed(cmd, lods_[lod].indexCount, 1, lods_[lod].firstIndex,
-                             (int32_t)c.firstVertex, 0);
-            stats_.chunksDrawn++;
-            stats_.triangles += (int)lods_[lod].indexCount / 3;
+        for (const GpuTile& g : gpuTiles_) {
+            setDrawOrigin(pc, f, g.origin);
+            Vec3 off{pc.offsetTime[0], pc.offsetTime[1], pc.offsetTime[2]};
+            bool bound = false;
+            for (const TerrainChunk& c : g.chunks) {
+                Vec3 mn = add(c.boundsMin, off), mx = add(c.boundsMax, off);
+                // Distance from the camera (the origin) to the chunk's box, ignoring height.
+                float dx = std::max({mn.x, 0.0f, -mx.x});
+                float dz = std::max({mn.z, 0.0f, -mx.z});
+                float d = std::sqrt(dx * dx + dz * dz);
+                if (d > maxDist || !boxVisible(planes, mn, mx)) continue;
+                if (!bound) {
+                    vkCmdPushConstants(cmd, sceneLayout_, stages, 0, sizeof(pc), &pc);
+                    VkDeviceSize zero = 0;
+                    vkCmdBindVertexBuffers(cmd, 0, 1, &g.vb.buffer, &zero);
+                    bound = true;
+                }
+                int lod = d < 900 ? 0 : d < 2000 ? 1 : d < 4500 ? 2 : 3;
+                vkCmdDrawIndexed(cmd, lods_[lod].indexCount, 1, lods_[lod].firstIndex,
+                                 (int32_t)c.firstVertex, 0);
+                stats_.chunksDrawn++;
+                stats_.triangles += (int)lods_[lod].indexCount / 3;
+            }
         }
     }
     if (vegetation_ && !resident_.empty()) drawProps(cmd, f);
-    if (waterIndexCount_) {
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, waterPipeline_);
-        vkCmdPushConstants(cmd, sceneLayout_,
-                           VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pc), &pc);
-        VkDeviceSize off = 0;
-        vkCmdBindVertexBuffers(cmd, 0, 1, &waterVB_.buffer, &off);
-        vkCmdBindIndexBuffer(cmd, waterIB_.buffer, 0, VK_INDEX_TYPE_UINT32);
-        vkCmdDrawIndexed(cmd, waterIndexCount_, 1, 0, 0, 0);
+    bool waterBound = false;
+    for (const GpuTile& g : gpuTiles_) {
+        if (!g.waterIndexCount) continue;
+        setDrawOrigin(pc, f, g.origin);
+        float dx = std::max({pc.offsetTime[0], 0.0f, -(pc.offsetTime[0] + (float)kTexturePeriod)});
+        float dz = std::max({pc.offsetTime[2], 0.0f, -(pc.offsetTime[2] + (float)kTexturePeriod)});
+        if (std::sqrt(dx * dx + dz * dz) > maxDist) continue;
+        if (!waterBound) {
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, waterPipeline_);
+            waterBound = true;
+        }
+        vkCmdPushConstants(cmd, sceneLayout_, stages, 0, sizeof(pc), &pc);
+        VkDeviceSize zero = 0;
+        vkCmdBindVertexBuffers(cmd, 0, 1, &g.wvb.buffer, &zero);
+        vkCmdBindIndexBuffer(cmd, g.wib.buffer, 0, VK_INDEX_TYPE_UINT32);
+        vkCmdDrawIndexed(cmd, g.waterIndexCount, 1, 0, 0, 0);
     }
     vkCmdEndRenderPass(cmd);
 }
 
-void Renderer::updatePropCells(const Vec3& cam) {
+void Renderer::updatePropCells(const DVec3& cam) {
     Vegetation& veg = *vegetation_;
     const float range = Vegetation::drawDistance(kPropPine);
     const float keep = range + 300.0f;  // hysteresis so cells don't flicker in and out
     const float cs = veg.cellSize();
     auto cellDist = [&](int cx, int cz) {
-        float x0 = veg.cellOriginX(cx), z0 = veg.cellOriginZ(cz);
-        float dx = std::max({x0 - cam.x, 0.0f, cam.x - (x0 + cs)});
-        float dz = std::max({z0 - cam.z, 0.0f, cam.z - (z0 + cs)});
-        return std::sqrt(dx * dx + dz * dz);
+        double x0 = veg.cellOriginX(cx), z0 = veg.cellOriginZ(cz);
+        double dx = std::max({x0 - cam.x, 0.0, cam.x - (x0 + cs)});
+        double dz = std::max({z0 - cam.z, 0.0, cam.z - (z0 + cs)});
+        return (float)std::sqrt(dx * dx + dz * dz);
     };
 
     // Release cells that are now far away.
@@ -505,7 +595,7 @@ void Renderer::updatePropCells(const Vec3& cam) {
     for (int cz = std::max(0, ccz - r); cz <= std::min(veg.cellsZ() - 1, ccz + r); ++cz)
         for (int cx = std::max(0, ccx - r); cx <= std::min(veg.cellsX() - 1, ccx + r); ++cx) {
             float d = cellDist(cx, cz);
-            if (d > range) continue;
+            if (d > range || !veg.cellReady(cx, cz)) continue;
             bool have = false;
             for (const ResidentCell& rc : resident_)
                 if (rc.cx == cx && rc.cz == cz) { have = true; break; }
@@ -514,7 +604,7 @@ void Renderer::updatePropCells(const Vec3& cam) {
     std::sort(wanted.begin(), wanted.end());
 
     // On the first frame load everything in view; afterwards a few cells per frame.
-    size_t budget = resident_.empty() ? wanted.size() : (size_t)kNewCellsPerFrame;
+    size_t budget = resident_.empty() || loadAll_ ? wanted.size() : (size_t)kNewCellsPerFrame;
     for (size_t i = 0; i < wanted.size() && i < budget; ++i) {
         // Oldest free slot that no in-flight frame can still be reading.
         int pick = -1;
@@ -547,17 +637,8 @@ void Renderer::updatePropCells(const Vec3& cam) {
 }
 
 void Renderer::drawProps(VkCommandBuffer cmd, const FrameInfo& f) {
-    ScenePC pc{};
-    std::memcpy(pc.viewProj, f.viewProj.m, 64);
-    set4(pc.camPos, f.camPos);
-    set4(pc.sunDir, f.sunDir);
-    set4(pc.fogColor, f.fogColor);
-    pc.params[0] = f.time;
-    pc.params[1] = f.fogStart;
-    pc.params[2] = f.fogEnd;
+    ScenePC pc = scenePC(f);
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, propPipeline_);
-    vkCmdPushConstants(cmd, sceneLayout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
-                       sizeof(pc), &pc);
     VkBuffer bufs[2] = {propVB_.buffer, instanceBuf_.buffer};
     VkDeviceSize offs[2] = {0, 0};
     vkCmdBindVertexBuffers(cmd, 0, 2, bufs, offs);
@@ -570,9 +651,10 @@ void Renderer::drawProps(VkCommandBuffer cmd, const FrameInfo& f) {
         if (t == kPropRock || t == kPropBush) return d < 90.0f ? 0 : 1;
         return d < 110.0f ? 0 : d < 450.0f ? 1 : 2;
     };
+    // Boxes here are camera-relative, so the camera sits at the origin.
     auto boxDist = [&](float x0, float z0, float x1, float z1) {
-        float dx = std::max({x0 - f.camPos.x, 0.0f, f.camPos.x - x1});
-        float dz = std::max({z0 - f.camPos.z, 0.0f, f.camPos.z - z1});
+        float dx = std::max({x0, 0.0f, -x1});
+        float dz = std::max({z0, 0.0f, -z1});
         return std::sqrt(dx * dx + dz * dz);
     };
     auto draw = [&](PropType t, int lod, uint32_t first, uint32_t count, uint32_t slot) {
@@ -585,8 +667,14 @@ void Renderer::drawProps(VkCommandBuffer cmd, const FrameInfo& f) {
     };
 
     for (const ResidentCell& rc : resident_) {
-        if (!boxVisible(planes, rc.boundsMin, rc.boundsMax)) continue;
-        float ox = vegetation_->cellOriginX(rc.cx), oz = vegetation_->cellOriginZ(rc.cz);
+        // Instances are stored relative to the cell corner; draw from there.
+        DVec3 origin{vegetation_->cellOriginX(rc.cx), 0.0, vegetation_->cellOriginZ(rc.cz)};
+        setDrawOrigin(pc, f, origin);
+        Vec3 off{pc.offsetTime[0], pc.offsetTime[1], pc.offsetTime[2]};
+        if (!boxVisible(planes, add(rc.boundsMin, off), add(rc.boundsMax, off))) continue;
+        vkCmdPushConstants(cmd, sceneLayout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                           0, sizeof(pc), &pc);
+        float ox = off.x, oz = off.z;
         float cellD = boxDist(ox, oz, ox + vegetation_->cellSize(), oz + vegetation_->cellSize());
         for (uint32_t t = 0; t < kPropTypeCount; ++t) {
             PropType type = (PropType)t;
@@ -607,7 +695,8 @@ void Renderer::drawProps(VkCommandBuffer cmd, const FrameInfo& f) {
                 float x0 = ox + (b % kPropSubBlocks) * sub, z0 = oz + (b / kPropSubBlocks) * sub;
                 float d = boxDist(x0 - 6, z0 - 6, x0 + sub + 6, z0 + sub + 6);
                 if (d > maxD) continue;
-                Vec3 mn{x0 - 6, rc.boundsMin.y, z0 - 6}, mx{x0 + sub + 6, rc.boundsMax.y, z0 + sub + 6};
+                Vec3 mn{x0 - 6, rc.boundsMin.y + off.y, z0 - 6},
+                     mx{x0 + sub + 6, rc.boundsMax.y + off.y, z0 + sub + 6};
                 if (!boxVisible(planes, mn, mx)) continue;
                 draw(type, lodFor(type, d), first, last - first, rc.slot);
             }
@@ -619,10 +708,16 @@ void Renderer::destroy() {
     if (!ctx_) return;
     VkDevice dev = ctx_->device;
     vkDeviceWaitIdle(dev);
-    ctx_->destroyBuffer(terrainVB_);
     ctx_->destroyBuffer(terrainIB_);
-    ctx_->destroyBuffer(waterVB_);
-    ctx_->destroyBuffer(waterIB_);
+    for (GpuTile& g : gpuTiles_) {
+        ctx_->destroyBuffer(g.vb);
+        ctx_->destroyBuffer(g.wvb);
+        ctx_->destroyBuffer(g.wib);
+    }
+    gpuTiles_.clear();
+    for (Retired& r : retired_) ctx_->destroyBuffer(r.buffer);
+    retired_.clear();
+    terrain_ = nullptr;
     ctx_->destroyBuffer(propVB_);
     ctx_->destroyBuffer(propIB_);
     ctx_->destroyBuffer(instanceBuf_);  // freeing the memory also unmaps it
