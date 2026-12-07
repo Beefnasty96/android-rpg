@@ -24,3 +24,17 @@ float fbm(vec2 p) {
 float fogFactor(float dist, float fogStart, float fogEnd) {
     return clamp((dist - fogStart) / (fogEnd - fogStart), 0.0, 1.0);
 }
+
+// Texture array layers (keep in sync with engine/textures.h).
+#define TEX_GRASS 0.0
+#define TEX_FOREST 1.0
+#define TEX_DIRT 2.0
+#define TEX_ROCK 3.0
+#define TEX_SAND 4.0
+#define TEX_SNOW 5.0
+#define TEX_BARK 6.0
+#define TEX_FOLIAGE 7.0
+
+// Shared lighting: warm sun plus a cool sky fill.
+const vec3 kSunColor = vec3(1.0, 0.92, 0.80) * 1.15;
+const vec3 kSkyAmbient = vec3(0.30, 0.36, 0.46);

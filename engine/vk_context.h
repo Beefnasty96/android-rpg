@@ -35,6 +35,8 @@ public:
     Image createImage(uint32_t w, uint32_t h, VkFormat format, VkImageUsageFlags usage,
                       VkImageAspectFlags aspect);
     void destroyImage(Image& img);
+    // Uploads a mipmapped 2D texture array (RGBA8 sRGB) ready for sampling.
+    Image createTextureArray(const struct TextureArrayData& data);
     VkFormat pickDepthFormat() const;
 
     // Records and submits a one-off command buffer, waiting for completion.
@@ -52,6 +54,7 @@ public:
     uint32_t queueFamily = 0;
     VkCommandPool commandPool = VK_NULL_HANDLE;
     VkPhysicalDeviceProperties properties{};
+    bool anisotropy = false;  // samplerAnisotropy enabled on the device
 
 private:
     VkCommandBuffer beginImmediate();

@@ -158,7 +158,7 @@ void createSwapchain(App& a) {
     if (!a.rendererReady) {
         a.depthFormat = a.ctx.pickDepthFormat();
         a.renderer.init(&a.ctx, a.colorFormat, a.depthFormat, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
-        if (a.gameReady) a.renderer.uploadTerrain(a.game.terrain());
+        if (a.gameReady) a.renderer.uploadTerrain(a.game.terrain(), &a.game.vegetation());
         a.rendererReady = true;
     }
 

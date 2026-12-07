@@ -4,6 +4,7 @@
 #include "vecmath.h"
 #include "renderer.h"
 #include "terrain.h"
+#include "vegetation.h"
 
 namespace rpg {
 
@@ -23,10 +24,12 @@ public:
     FrameInfo frame(float aspect) const;
 
     const Terrain& terrain() const { return terrain_; }
+    Vegetation& vegetation() { return vegetation_; }
     Player& player() { return player_; }
 
 private:
     Terrain terrain_;
+    Vegetation vegetation_;
     Player player_;
     float time_ = 0;
 };

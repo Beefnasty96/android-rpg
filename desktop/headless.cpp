@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 
+#include "biome.h"
 #include "game.h"
 #include "log.h"
 #include "renderer.h"
@@ -33,7 +34,7 @@ int main(int argc, char** argv) {
     VkFormat depthFormat = ctx.pickDepthFormat();
     Renderer renderer;
     renderer.init(&ctx, colorFormat, depthFormat, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-    renderer.uploadTerrain(game.terrain());
+    renderer.uploadTerrain(game.terrain(), &game.vegetation());
 
     Image color = ctx.createImage(W, H, colorFormat,
                                   VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
@@ -54,19 +55,50 @@ int main(int argc, char** argv) {
                                        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
                                            VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
 
-    // Shots: spawn view, then turned around, then after walking, then from high up.
-    struct Shot { const char* name; float yawOffset; float walk; float lift; float pitch; };
+    // Extra viewpoints found by searching near spawn: an open meadow, a forest edge seen
+    // from outside, and a beach looking along the shore.
+    const Terrain& T = game.terrain();
+    auto find = [&](auto score) {
+        Vec3 best = T.spawn();
+        float bestS = -1e9f;
+        for (int j = -60; j <= 60; ++j)
+            for (int i = -60; i <= 60; ++i) {
+                float x = T.spawn().x + i * 60.0f, z = T.spawn().z + j * 60.0f;
+                if (std::fabs(x) > T.halfExtentX() - 50 || std::fabs(z) > T.halfExtentZ() - 50) continue;
+                float h = T.heightAt(x, z);
+                if (T.waterAt(x, z) > h - 0.5f) continue;
+                float s = score(x, z, h) - 0.0001f * (std::fabs(i) + std::fabs(j));
+                if (s > bestS) { bestS = s; best = Vec3{x, h, z}; }
+            }
+        return best;
+    };
+    auto forestAt = [&](float x, float z) {
+        return biomeAt(x, z, T.slopeAt(x, z), T.sandAt(x, z), T.heightAt(x, z)).forest;
+    };
+    Vec3 meadow = find([&](float x, float z, float) {
+        return -2 * forestAt(x, z) - 3 * T.slopeAt(x, z) - 2 * T.sandAt(x, z) + forestAt(x + 300, z);
+    });
+    Vec3 beach = find([&](float x, float z, float) {
+        return T.sandAt(x, z) - T.slopeAt(x, z) * 2;
+    });
+
+    struct Shot { const char* name; Vec3 at; float yaw; float walk; float lift; float pitch; };
+    const float sy = T.spawnYaw();
     const Shot shots[] = {
-        {"spawn", 0.0f, 0.0f, 0.0f, -0.05f},
-        {"inland", 3.1f, 0.0f, 0.0f, -0.05f},
-        {"walked", 3.1f, 60.0f, 0.0f, -0.02f},
-        {"aerial", 0.6f, 0.0f, 250.0f, -0.35f},
+        {"spawn", T.spawn(), sy, 0.0f, 0.0f, -0.05f},
+        {"inland", T.spawn(), sy + 3.1f, 0.0f, 0.0f, -0.05f},
+        {"walked", T.spawn(), sy + 3.1f, 60.0f, 0.0f, -0.02f},
+        {"aerial", T.spawn(), sy + 0.6f, 0.0f, 250.0f, -0.35f},
+        {"meadow", meadow, kPi * 0.5f, 0.0f, 0.0f, -0.04f},
+        {"beach", beach, sy + 1.2f, 0.0f, 0.0f, -0.08f},
+        {"hilltop", meadow, kPi * 0.5f, 0.0f, 40.0f, -0.12f},
+        {"edge", meadow, kPi * 0.5f, 240.0f, 0.0f, 0.02f},
     };
     InputState idle;
     for (const Shot& s : shots) {
         Player& p = game.player();
-        p.pos = game.terrain().spawn();
-        p.yaw = game.terrain().spawnYaw() + s.yawOffset;
+        p.pos = s.at;
+        p.yaw = s.yaw;
         p.pitch = s.pitch;
         for (int i = 0; i < 4; ++i) game.update(0.05f, idle);  // settle on the ground
         if (s.walk > 0) {
@@ -98,8 +130,8 @@ int main(int argc, char** argv) {
         std::fclose(out);
         vkUnmapMemory(ctx.device, readback.memory);
         const RenderStats& st = renderer.stats();
-        LOGI("%s: %d chunks, %d triangles, player at (%.0f, %.1f, %.0f)%s", path.c_str(),
-             st.chunksDrawn, st.triangles, p.pos.x, p.pos.y, p.pos.z, p.swimming ? " swimming" : "");
+        LOGI("%s: %d chunks, %d props in %d draws, %d triangles, player at (%.0f, %.1f, %.0f)%s",
+             path.c_str(), st.chunksDrawn, st.props, st.propDraws, st.triangles, p.pos.x, p.pos.y, p.pos.z, p.swimming ? " swimming" : "");
     }
 
     vkDestroyFramebuffer(ctx.device, fb, nullptr);

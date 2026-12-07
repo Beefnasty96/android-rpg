@@ -16,7 +16,8 @@ constexpr int kChunkTotalVerts = kChunkGridVerts + kChunkSkirtVerts;
 
 struct TerrainVertex {
     float pos[3];
-    int8_t normal[4];  // xyz = normal (snorm), w = sand amount (snorm 0..127)
+    int8_t normal[4];     // xyz = normal (snorm), w = sand amount (snorm 0..127)
+    uint8_t material[4];  // unorm: x forest floor, y dry grass, z dirt, w unused (see biome.h)
 };
 
 struct TerrainChunk {
@@ -41,6 +42,8 @@ public:
 
     float heightAt(float x, float z) const;  // bilinear ground height in meters
     float waterAt(float x, float z) const;   // water surface height, or -1e9 when dry
+    float sandAt(float x, float z) const;    // shoreline sand amount 0..1
+    float slopeAt(float x, float z) const;   // 1 - normal.y: 0 flat, ~0.3 steep
 
     Vec3 spawn() const { return spawn_; }
     float spawnYaw() const { return spawnYaw_; }
@@ -62,6 +65,7 @@ private:
     std::vector<float> heights_;
     std::vector<float> water_;  // 0 = dry
     std::vector<uint8_t> sand_;
+    std::vector<uint8_t> material_;  // 4 bytes per sample, same layout as TerrainVertex
     Vec3 spawn_;
     float spawnYaw_ = 0;
 };

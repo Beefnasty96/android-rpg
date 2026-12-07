@@ -4,12 +4,15 @@
 #include <cstring>
 
 #include "log.h"
+#include "shaders/gen/props_frag.h"
+#include "shaders/gen/props_vert.h"
 #include "shaders/gen/sky_frag.h"
 #include "shaders/gen/sky_vert.h"
 #include "shaders/gen/terrain_frag.h"
 #include "shaders/gen/terrain_vert.h"
 #include "shaders/gen/water_frag.h"
 #include "shaders/gen/water_vert.h"
+#include "textures.h"
 
 namespace rpg {
 
@@ -47,6 +50,10 @@ void extractPlanes(const Mat4& m, Plane out[4]) {
     }
 }
 
+constexpr uint32_t kPropSlots = 128;      // prop cells resident on the GPU at once
+constexpr int kNewCellsPerFrame = 2;      // spreads generation work over frames
+constexpr uint64_t kSlotReuseDelay = 4;   // frames before a freed slot may be overwritten
+
 bool boxVisible(const Plane planes[4], const Vec3& mn, const Vec3& mx) {
     for (int i = 0; i < 4; ++i) {
         const Plane& p = planes[i];
@@ -64,7 +71,77 @@ void Renderer::init(VkContext* ctx, VkFormat colorFormat, VkFormat depthFormat,
     colorFormat_ = colorFormat;
     depthFormat_ = depthFormat;
     createRenderPass(finalColorLayout);
+    createTextures();
     createPipelines();
+    createPropMeshes();
+}
+
+void Renderer::createTextures() {
+    TextureArrayData data = generateWorldTextures();
+    textures_ = ctx_->createTextureArray(data);
+
+    VkSamplerCreateInfo sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+    sci.magFilter = VK_FILTER_LINEAR;
+    sci.minFilter = VK_FILTER_LINEAR;
+    sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+    sci.addressModeU = sci.addressModeV = sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+    sci.maxLod = (float)data.mipLevels;
+    if (ctx_->anisotropy) {
+        sci.anisotropyEnable = VK_TRUE;
+        sci.maxAnisotropy = std::min(8.0f, ctx_->properties.limits.maxSamplerAnisotropy);
+    }
+    VK_CHECK(vkCreateSampler(ctx_->device, &sci, nullptr, &sampler_));
+
+    VkDescriptorSetLayoutBinding b{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
+                                   VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+    VkDescriptorSetLayoutCreateInfo dl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    dl.bindingCount = 1;
+    dl.pBindings = &b;
+    VK_CHECK(vkCreateDescriptorSetLayout(ctx_->device, &dl, nullptr, &setLayout_));
+
+    VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1};
+    VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    dp.maxSets = 1;
+    dp.poolSizeCount = 1;
+    dp.pPoolSizes = &ps;
+    VK_CHECK(vkCreateDescriptorPool(ctx_->device, &dp, nullptr, &descPool_));
+
+    VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    ai.descriptorPool = descPool_;
+    ai.descriptorSetCount = 1;
+    ai.pSetLayouts = &setLayout_;
+    VK_CHECK(vkAllocateDescriptorSets(ctx_->device, &ai, &texSet_));
+
+    VkDescriptorImageInfo ii{sampler_, textures_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    w.dstSet = texSet_;
+    w.dstBinding = 0;
+    w.descriptorCount = 1;
+    w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    w.pImageInfo = &ii;
+    vkUpdateDescriptorSets(ctx_->device, 1, &w, 0, nullptr);
+}
+
+void Renderer::createPropMeshes() {
+    PropMesh meshes[kPropTypeCount][kPropLods];
+    buildPropMeshes(meshes);
+    std::vector<PropVertex> verts;
+    std::vector<uint16_t> idx;
+    for (int t = 0; t < (int)kPropTypeCount; ++t)
+        for (int l = 0; l < kPropLods; ++l) {
+            const PropMesh& m = meshes[t][l];
+            propMeshes_[t][l] = {(uint32_t)idx.size(), (uint32_t)m.indices.size(), (int32_t)verts.size()};
+            verts.insert(verts.end(), m.vertices.begin(), m.vertices.end());
+            idx.insert(idx.end(), m.indices.begin(), m.indices.end());
+        }
+    propVB_ = ctx_->createDeviceBuffer(verts.data(), verts.size() * sizeof(PropVertex),
+                                       VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+    propIB_ = ctx_->createDeviceBuffer(idx.data(), idx.size() * sizeof(uint16_t),
+                                       VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
+    LOGI("Prop meshes: pine %u/%u/%u, broadleaf %u/%u/%u triangles",
+         propMeshes_[kPropPine][0].indexCount / 3, propMeshes_[kPropPine][1].indexCount / 3,
+         propMeshes_[kPropPine][2].indexCount / 3, propMeshes_[kPropBroadleaf][0].indexCount / 3,
+         propMeshes_[kPropBroadleaf][1].indexCount / 3, propMeshes_[kPropBroadleaf][2].indexCount / 3);
 }
 
 void Renderer::createRenderPass(VkImageLayout finalLayout) {
@@ -211,8 +288,10 @@ void Renderer::createPipelines() {
     VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     plci.pushConstantRangeCount = 1;
     plci.pPushConstantRanges = &range;
-    VK_CHECK(vkCreatePipelineLayout(ctx_->device, &plci, nullptr, &sceneLayout_));
     VK_CHECK(vkCreatePipelineLayout(ctx_->device, &plci, nullptr, &skyLayout_));
+    plci.setLayoutCount = 1;
+    plci.pSetLayouts = &setLayout_;
+    VK_CHECK(vkCreatePipelineLayout(ctx_->device, &plci, nullptr, &sceneLayout_));
 
     skyPipeline_ = makePipeline(spv_sky_vert, sizeof(spv_sky_vert), spv_sky_frag,
                                 sizeof(spv_sky_frag), skyLayout_, {}, {}, false, false, false);
@@ -221,7 +300,8 @@ void Renderer::createPipelines() {
         {0, sizeof(TerrainVertex), VK_VERTEX_INPUT_RATE_VERTEX}};
     std::vector<VkVertexInputAttributeDescription> ta = {
         {0, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(TerrainVertex, pos)},
-        {1, 0, VK_FORMAT_R8G8B8A8_SNORM, offsetof(TerrainVertex, normal)}};
+        {1, 0, VK_FORMAT_R8G8B8A8_SNORM, offsetof(TerrainVertex, normal)},
+        {2, 0, VK_FORMAT_R8G8B8A8_UNORM, offsetof(TerrainVertex, material)}};
     terrainPipeline_ = makePipeline(spv_terrain_vert, sizeof(spv_terrain_vert), spv_terrain_frag,
                                     sizeof(spv_terrain_frag), sceneLayout_, tb, ta, true, true, false);
 
@@ -231,9 +311,46 @@ void Renderer::createPipelines() {
         {0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0}};
     waterPipeline_ = makePipeline(spv_water_vert, sizeof(spv_water_vert), spv_water_frag,
                                   sizeof(spv_water_frag), sceneLayout_, wb, wa, true, false, true);
+
+    std::vector<VkVertexInputBindingDescription> pb = {
+        {0, sizeof(PropVertex), VK_VERTEX_INPUT_RATE_VERTEX},
+        {1, sizeof(PropInstance), VK_VERTEX_INPUT_RATE_INSTANCE}};
+    std::vector<VkVertexInputAttributeDescription> pa = {
+        {0, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(PropVertex, pos)},
+        {1, 0, VK_FORMAT_R8G8B8A8_SNORM, offsetof(PropVertex, normal)},
+        {2, 0, VK_FORMAT_R8G8B8A8_UNORM, offsetof(PropVertex, color)},
+        {3, 1, VK_FORMAT_R32G32B32_SFLOAT, offsetof(PropInstance, pos)},
+        {4, 1, VK_FORMAT_R32G32_SFLOAT, offsetof(PropInstance, rotation)},
+        {5, 1, VK_FORMAT_R8G8B8A8_UNORM, offsetof(PropInstance, tint)},
+        {6, 1, VK_FORMAT_R8G8B8A8_UNORM, offsetof(PropInstance, extra)}};
+    propPipeline_ = makePipeline(spv_props_vert, sizeof(spv_props_vert), spv_props_frag,
+                                 sizeof(spv_props_frag), sceneLayout_, pb, pa, true, true, false);
 }
 
-void Renderer::uploadTerrain(const Terrain& t) {
+void Renderer::uploadTerrain(const Terrain& t, Vegetation* vegetation) {
+    // Instance slots for prop cells (released and rebuilt if the world is re-uploaded).
+    ctx_->destroyBuffer(instanceBuf_);
+    instanceMapped_ = nullptr;
+    resident_.clear();
+    freeSlots_.clear();
+    vegetation_ = vegetation;
+    if (vegetation_) {
+        slotCapacity_ = vegetation_->maxPerCell();
+        instanceBuf_ = ctx_->createBuffer((VkDeviceSize)kPropSlots * slotCapacity_ * sizeof(PropInstance),
+                                          VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+                                          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                              VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        void* mapped = nullptr;
+        VK_CHECK(vkMapMemory(ctx_->device, instanceBuf_.memory, 0, VK_WHOLE_SIZE, 0, &mapped));
+        instanceMapped_ = (uint8_t*)mapped;
+        for (uint32_t i = 0; i < kPropSlots; ++i) freeSlots_.push_back({kPropSlots - 1 - i, 0});
+    }
+    ctx_->destroyBuffer(terrainVB_);
+    ctx_->destroyBuffer(terrainIB_);
+    ctx_->destroyBuffer(waterVB_);
+    ctx_->destroyBuffer(waterIB_);
+    waterIndexCount_ = 0;
+
     // One shared index buffer with four detail levels (every 1st, 2nd, 4th, 8th vertex).
     std::vector<uint16_t> idx;
     lods_.clear();
@@ -317,6 +434,10 @@ void Renderer::record(VkCommandBuffer cmd, VkFramebuffer fb, VkExtent2D extent, 
     pc.params[2] = f.fogEnd;
 
     stats_ = {};
+    ++frame_;
+    if (vegetation_) updatePropCells(f.camPos);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, sceneLayout_, 0, 1, &texSet_, 0,
+                            nullptr);
     if (terrainVB_.buffer) {
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, terrainPipeline_);
         vkCmdPushConstants(cmd, sceneLayout_,
@@ -340,6 +461,7 @@ void Renderer::record(VkCommandBuffer cmd, VkFramebuffer fb, VkExtent2D extent, 
             stats_.triangles += (int)lods_[lod].indexCount / 3;
         }
     }
+    if (vegetation_ && !resident_.empty()) drawProps(cmd, f);
     if (waterIndexCount_) {
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, waterPipeline_);
         vkCmdPushConstants(cmd, sceneLayout_,
@@ -352,6 +474,147 @@ void Renderer::record(VkCommandBuffer cmd, VkFramebuffer fb, VkExtent2D extent, 
     vkCmdEndRenderPass(cmd);
 }
 
+void Renderer::updatePropCells(const Vec3& cam) {
+    Vegetation& veg = *vegetation_;
+    const float range = Vegetation::drawDistance(kPropPine);
+    const float keep = range + 300.0f;  // hysteresis so cells don't flicker in and out
+    const float cs = veg.cellSize();
+    auto cellDist = [&](int cx, int cz) {
+        float x0 = veg.cellOriginX(cx), z0 = veg.cellOriginZ(cz);
+        float dx = std::max({x0 - cam.x, 0.0f, cam.x - (x0 + cs)});
+        float dz = std::max({z0 - cam.z, 0.0f, cam.z - (z0 + cs)});
+        return std::sqrt(dx * dx + dz * dz);
+    };
+
+    // Release cells that are now far away.
+    for (size_t i = 0; i < resident_.size();) {
+        if (cellDist(resident_[i].cx, resident_[i].cz) > keep) {
+            freeSlots_.push_back({resident_[i].slot, frame_});
+            resident_[i] = resident_.back();
+            resident_.pop_back();
+        } else {
+            ++i;
+        }
+    }
+
+    // Find wanted cells that are missing, nearest first.
+    int ccx = (int)std::floor((cam.x - veg.cellOriginX(0)) / cs);
+    int ccz = (int)std::floor((cam.z - veg.cellOriginZ(0)) / cs);
+    int r = (int)std::ceil(range / cs) + 1;
+    std::vector<std::pair<float, int>> wanted;
+    for (int cz = std::max(0, ccz - r); cz <= std::min(veg.cellsZ() - 1, ccz + r); ++cz)
+        for (int cx = std::max(0, ccx - r); cx <= std::min(veg.cellsX() - 1, ccx + r); ++cx) {
+            float d = cellDist(cx, cz);
+            if (d > range) continue;
+            bool have = false;
+            for (const ResidentCell& rc : resident_)
+                if (rc.cx == cx && rc.cz == cz) { have = true; break; }
+            if (!have) wanted.push_back({d, cz * veg.cellsX() + cx});
+        }
+    std::sort(wanted.begin(), wanted.end());
+
+    // On the first frame load everything in view; afterwards a few cells per frame.
+    size_t budget = resident_.empty() ? wanted.size() : (size_t)kNewCellsPerFrame;
+    for (size_t i = 0; i < wanted.size() && i < budget; ++i) {
+        // Oldest free slot that no in-flight frame can still be reading.
+        int pick = -1;
+        for (size_t s = 0; s < freeSlots_.size(); ++s)
+            if (freeSlots_[s].freedAt == 0 || freeSlots_[s].freedAt + kSlotReuseDelay <= frame_) {
+                pick = (int)s;
+                break;
+            }
+        if (pick < 0) break;
+        uint32_t slot = freeSlots_[pick].slot;
+        freeSlots_.erase(freeSlots_.begin() + pick);
+
+        int cx = wanted[i].second % veg.cellsX(), cz = wanted[i].second / veg.cellsX();
+        const PropCell& c = veg.cell(cx, cz);
+        ResidentCell rc;
+        rc.cx = cx;
+        rc.cz = cz;
+        rc.slot = slot;
+        uint32_t n = std::min<uint32_t>((uint32_t)c.instances.size(), slotCapacity_);
+        for (size_t k = 0; k <= kPropTypeCount * kPropSubBlockCount; ++k)
+            rc.ranges[k] = std::min(c.ranges[k], n);
+        rc.boundsMin = c.boundsMin;
+        rc.boundsMax = c.boundsMax;
+        std::memcpy(instanceMapped_ + (size_t)slot * slotCapacity_ * sizeof(PropInstance),
+                    c.instances.data(), n * sizeof(PropInstance));
+        resident_.push_back(rc);
+    }
+    // Keep resident cells warm in the vegetation cache (used for trunk collisions too).
+    for (const ResidentCell& rc : resident_) veg.cell(rc.cx, rc.cz);
+}
+
+void Renderer::drawProps(VkCommandBuffer cmd, const FrameInfo& f) {
+    ScenePC pc{};
+    std::memcpy(pc.viewProj, f.viewProj.m, 64);
+    set4(pc.camPos, f.camPos);
+    set4(pc.sunDir, f.sunDir);
+    set4(pc.fogColor, f.fogColor);
+    pc.params[0] = f.time;
+    pc.params[1] = f.fogStart;
+    pc.params[2] = f.fogEnd;
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, propPipeline_);
+    vkCmdPushConstants(cmd, sceneLayout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
+                       sizeof(pc), &pc);
+    VkBuffer bufs[2] = {propVB_.buffer, instanceBuf_.buffer};
+    VkDeviceSize offs[2] = {0, 0};
+    vkCmdBindVertexBuffers(cmd, 0, 2, bufs, offs);
+    vkCmdBindIndexBuffer(cmd, propIB_.buffer, 0, VK_INDEX_TYPE_UINT16);
+
+    Plane planes[4];
+    extractPlanes(f.viewProj, planes);
+    const float sub = vegetation_->cellSize() / kPropSubBlocks;
+    auto lodFor = [](PropType t, float d) {
+        if (t == kPropRock || t == kPropBush) return d < 90.0f ? 0 : 1;
+        return d < 110.0f ? 0 : d < 450.0f ? 1 : 2;
+    };
+    auto boxDist = [&](float x0, float z0, float x1, float z1) {
+        float dx = std::max({x0 - f.camPos.x, 0.0f, f.camPos.x - x1});
+        float dz = std::max({z0 - f.camPos.z, 0.0f, f.camPos.z - z1});
+        return std::sqrt(dx * dx + dz * dz);
+    };
+    auto draw = [&](PropType t, int lod, uint32_t first, uint32_t count, uint32_t slot) {
+        const PropMeshRange& m = propMeshes_[t][lod];
+        vkCmdDrawIndexed(cmd, m.indexCount, count, m.firstIndex, m.vertexOffset,
+                         slot * slotCapacity_ + first);
+        stats_.props += (int)count;
+        stats_.propDraws++;
+        stats_.triangles += (int)(m.indexCount / 3 * count);
+    };
+
+    for (const ResidentCell& rc : resident_) {
+        if (!boxVisible(planes, rc.boundsMin, rc.boundsMax)) continue;
+        float ox = vegetation_->cellOriginX(rc.cx), oz = vegetation_->cellOriginZ(rc.cz);
+        float cellD = boxDist(ox, oz, ox + vegetation_->cellSize(), oz + vegetation_->cellSize());
+        for (uint32_t t = 0; t < kPropTypeCount; ++t) {
+            PropType type = (PropType)t;
+            float maxD = Vegetation::drawDistance(type);
+            if (cellD > maxD) continue;
+            uint32_t tb = rc.ranges[t * kPropSubBlockCount], te = rc.ranges[(t + 1) * kPropSubBlockCount];
+            if (tb == te) continue;
+            if (lodFor(type, cellD) == kPropLods - 1 || (type >= kPropBush && cellD > 90.0f)) {
+                // Whole cell is far: one draw for every instance of this type.
+                draw(type, lodFor(type, cellD), tb, te - tb, rc.slot);
+                continue;
+            }
+            // Near cell: per sub-block, so close trees get detail and far ones don't.
+            for (int b = 0; b < kPropSubBlockCount; ++b) {
+                uint32_t first = rc.ranges[t * kPropSubBlockCount + b];
+                uint32_t last = rc.ranges[t * kPropSubBlockCount + b + 1];
+                if (first == last) continue;
+                float x0 = ox + (b % kPropSubBlocks) * sub, z0 = oz + (b / kPropSubBlocks) * sub;
+                float d = boxDist(x0 - 6, z0 - 6, x0 + sub + 6, z0 + sub + 6);
+                if (d > maxD) continue;
+                Vec3 mn{x0 - 6, rc.boundsMin.y, z0 - 6}, mx{x0 + sub + 6, rc.boundsMax.y, z0 + sub + 6};
+                if (!boxVisible(planes, mn, mx)) continue;
+                draw(type, lodFor(type, d), first, last - first, rc.slot);
+            }
+        }
+    }
+}
+
 void Renderer::destroy() {
     if (!ctx_) return;
     VkDevice dev = ctx_->device;
@@ -360,6 +623,18 @@ void Renderer::destroy() {
     ctx_->destroyBuffer(terrainIB_);
     ctx_->destroyBuffer(waterVB_);
     ctx_->destroyBuffer(waterIB_);
+    ctx_->destroyBuffer(propVB_);
+    ctx_->destroyBuffer(propIB_);
+    ctx_->destroyBuffer(instanceBuf_);  // freeing the memory also unmaps it
+    instanceMapped_ = nullptr;
+    resident_.clear();
+    freeSlots_.clear();
+    vegetation_ = nullptr;
+    ctx_->destroyImage(textures_);
+    vkDestroySampler(dev, sampler_, nullptr);
+    vkDestroyDescriptorPool(dev, descPool_, nullptr);
+    vkDestroyDescriptorSetLayout(dev, setLayout_, nullptr);
+    vkDestroyPipeline(dev, propPipeline_, nullptr);
     vkDestroyPipeline(dev, skyPipeline_, nullptr);
     vkDestroyPipeline(dev, terrainPipeline_, nullptr);
     vkDestroyPipeline(dev, waterPipeline_, nullptr);

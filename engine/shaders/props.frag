@@ -1,0 +1,39 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "scene_pc.glsl"
+#include "common.glsl"
+layout(set = 0, binding = 0) uniform sampler2DArray tex;
+layout(location = 0) in vec3 vWorld;
+layout(location = 1) in vec3 vNormal;
+layout(location = 2) in vec3 vObj;
+layout(location = 3) in vec3 vObjNormal;
+layout(location = 4) in vec3 vColor;
+layout(location = 5) in vec3 vTint;
+layout(location = 6) in float vAO;
+layout(location = 7) flat in float vLayer;
+layout(location = 0) out vec4 outColor;
+
+void main() {
+    vec3 n = normalize(vNormal);
+    vec3 an = abs(normalize(vObjNormal));
+    bool foliage = vLayer == TEX_FOLIAGE;
+    float k = vLayer == TEX_BARK ? 0.9 : foliage ? 0.45 : 0.7;
+    // Two-plane projection: top-down for flat-ish faces, sideways for steep ones.
+    vec2 uvSide = (an.x > an.z ? vObj.zy : vObj.xy) * k;
+    vec3 t = mix(texture(tex, vec3(uvSide, vLayer)).rgb, texture(tex, vec3(vObj.xz * k, vLayer)).rgb,
+                 smoothstep(0.45, 0.85, an.y));
+
+    vec3 tint = foliage ? vTint : vec3(dot(vTint, vec3(0.333)));
+    vec3 base = t * 2.0 * vColor * tint;
+    if (vLayer == TEX_ROCK) base = t * vColor * tint;  // the rock texture is already coloured
+
+    vec3 l = normalize(pc.sunDir.xyz);
+    float ndl = dot(n, l);
+    // Leaves let some light through: soft "wrap" lighting instead of a hard terminator.
+    float diff = foliage ? clamp(ndl * 0.6 + 0.4, 0.0, 1.0) : max(ndl, 0.0);
+    float ao = mix(0.35, 1.0, vAO);
+    vec3 lit = base * (kSunColor * diff * mix(0.6, 1.0, ao) + kSkyAmbient * (0.55 + 0.45 * n.y) * ao);
+
+    float dist = length(vWorld - pc.camPos.xyz);
+    outColor = vec4(mix(lit, pc.fogColor.rgb, fogFactor(dist, pc.params.y, pc.params.z)), 1.0);
+}

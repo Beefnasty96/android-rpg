@@ -14,7 +14,8 @@ add_library(rpg SHARED
     ${ENGINE}/vk_context.cpp
     ${ENGINE}/terrain.cpp
     ${ENGINE}/renderer.cpp
-    ${ENGINE}/game.cpp)
+    ${ENGINE}/game.cpp
+    ${ENGINE}/biome.cpp ${ENGINE}/textures.cpp ${ENGINE}/vegetation.cpp)
 target_include_directories(rpg PRIVATE ${ENGINE})
 target_compile_definitions(rpg PRIVATE VK_USE_PLATFORM_ANDROID_KHR)
 target_compile_options(rpg PRIVATE -Wall -Wno-missing-field-initializers -O2)

@@ -15,6 +15,7 @@ constexpr float kGravity = 18.0f;
 constexpr float kJumpSpeed = 6.0f;
 constexpr float kStickTurnRate = 2.6f;  // rad/s at full stick
 constexpr float kSwimDepth = 1.3f;      // water deeper than this means swimming
+constexpr float kPlayerRadius = 0.35f;  // for bumping into tree trunks and boulders
 
 Vec3 srgb(float r, float g, float b) {
     return {std::pow(r, 2.2f), std::pow(g, 2.2f), std::pow(b, 2.2f)};
@@ -23,6 +24,7 @@ Vec3 srgb(float r, float g, float b) {
 
 bool Game::init(const uint8_t* data, size_t size) {
     if (!terrain_.load(data, size)) return false;
+    vegetation_.init(&terrain_);
     player_.pos = terrain_.spawn();
     player_.yaw = terrain_.spawnYaw();
     player_.pitch = -0.05f;
@@ -57,6 +59,9 @@ void Game::update(float dt, const InputState& in) {
     float ex = terrain_.halfExtentX() - 1, ez = terrain_.halfExtentZ() - 1;
     next.x = std::clamp(next.x, -ex, ex);
     next.z = std::clamp(next.z, -ez, ez);
+
+    // Tree trunks and big rocks block walking (travel mode flies straight through).
+    if (!in.travel) vegetation_.collide(next.x, next.z, kPlayerRadius);
 
     // Very steep slopes block walking (but not travel mode).
     float ground = terrain_.heightAt(next.x, next.z);

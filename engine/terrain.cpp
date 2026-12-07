@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstring>
 
+#include "biome.h"
 #include "log.h"
 
 namespace rpg {
@@ -63,6 +64,21 @@ bool Terrain::load(const uint8_t* data, size_t size) {
             sand_[(size_t)z * w_ + x] = (uint8_t)(s * 127);
         }
 
+    // Ground materials (forest floor, dry grass, dirt) from the shared biome rules.
+    material_.assign(n * 4, 0);
+    for (int z = 0; z < h_; ++z)
+        for (int x = 0; x < w_; ++x) {
+            float dx = sample(x + 1, z) - sample(x - 1, z);
+            float dz = sample(x, z + 1) - sample(x, z - 1);
+            float ny = normalize(Vec3{-dx, 2.0f * spacing_, -dz}).y;
+            size_t i = (size_t)z * w_ + x;
+            Biome b = biomeAt(x * spacing_ - halfExtentX(), z * spacing_ - halfExtentZ(), 1.0f - ny,
+                              sand_[i] / 127.0f, heights_[i]);
+            material_[i * 4 + 0] = (uint8_t)std::lround(b.forest * 255);
+            material_[i * 4 + 1] = (uint8_t)std::lround(b.dry * 255);
+            material_[i * 4 + 2] = (uint8_t)std::lround(b.dirt * 255);
+        }
+
     spawn_ = Vec3{hd.spawnX, 0, hd.spawnZ};
     spawn_.y = heightAt(spawn_.x, spawn_.z);
     spawnYaw_ = hd.spawnYaw;
@@ -107,6 +123,24 @@ float Terrain::waterAt(float wx, float wz) const {
     return best > 0 ? best : kDry;
 }
 
+float Terrain::sandAt(float wx, float wz) const {
+    float fx = std::clamp((wx + halfExtentX()) / spacing_, 0.0f, (float)(w_ - 1));
+    float fz = std::clamp((wz + halfExtentZ()) / spacing_, 0.0f, (float)(h_ - 1));
+    int x0 = std::min((int)fx, w_ - 2), z0 = std::min((int)fz, h_ - 2);
+    float tx = fx - x0, tz = fz - z0;
+    auto s = [&](int x, int z) { return sand_[(size_t)z * w_ + x] / 127.0f; };
+    return (s(x0, z0) * (1 - tx) + s(x0 + 1, z0) * tx) * (1 - tz) +
+           (s(x0, z0 + 1) * (1 - tx) + s(x0 + 1, z0 + 1) * tx) * tz;
+}
+
+float Terrain::slopeAt(float wx, float wz) const {
+    float e = spacing_;
+    float dx = heightAt(wx + e, wz) - heightAt(wx - e, wz);
+    float dz = heightAt(wx, wz + e) - heightAt(wx, wz - e);
+    Vec3 n = normalize(Vec3{-dx, 2.0f * e, -dz});
+    return 1.0f - n.y;
+}
+
 void Terrain::buildChunks() {
     int chunksX = (w_ - 1 + kChunkQuads - 1) / kChunkQuads;
     int chunksZ = (h_ - 1 + kChunkQuads - 1) / kChunkQuads;
@@ -129,6 +163,7 @@ void Terrain::buildChunks() {
         v.normal[1] = (int8_t)std::lround(n.y * 127);
         v.normal[2] = (int8_t)std::lround(n.z * 127);
         v.normal[3] = (int8_t)sand_[(size_t)sz * w_ + sx];
+        std::memcpy(v.material, &material_[((size_t)sz * w_ + sx) * 4], 4);
         return v;
     };
 

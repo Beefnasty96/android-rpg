@@ -7,6 +7,7 @@
 
 #include "vecmath.h"
 #include "terrain.h"
+#include "vegetation.h"
 #include "vk_context.h"
 
 namespace rpg {
@@ -24,6 +25,8 @@ struct FrameInfo {
 struct RenderStats {
     int chunksDrawn = 0;
     int triangles = 0;
+    int props = 0;       // trees, bushes and rocks drawn
+    int propDraws = 0;   // draw calls spent on them
 };
 
 class Renderer {
@@ -31,7 +34,9 @@ public:
     // finalColorLayout: PRESENT_SRC_KHR for swapchains, TRANSFER_SRC_OPTIMAL for screenshots.
     void init(VkContext* ctx, VkFormat colorFormat, VkFormat depthFormat,
               VkImageLayout finalColorLayout);
-    void uploadTerrain(const Terrain& terrain);
+    // vegetation may be null (no trees). The renderer pulls prop cells from it as the
+    // camera moves, so it must outlive the renderer or be re-uploaded.
+    void uploadTerrain(const Terrain& terrain, Vegetation* vegetation = nullptr);
     void destroy();
 
     VkRenderPass renderPass() const { return renderPass_; }
@@ -41,6 +46,10 @@ public:
 
 private:
     void createRenderPass(VkImageLayout finalLayout);
+    void createTextures();
+    void createPropMeshes();
+    void updatePropCells(const Vec3& camPos);
+    void drawProps(VkCommandBuffer cmd, const FrameInfo& f);
     void createPipelines();
     VkPipeline makePipeline(const uint32_t* vs, size_t vsSize, const uint32_t* fs, size_t fsSize,
                             VkPipelineLayout layout,
@@ -53,7 +62,33 @@ private:
     VkRenderPass renderPass_ = VK_NULL_HANDLE;
     VkPipelineLayout sceneLayout_ = VK_NULL_HANDLE, skyLayout_ = VK_NULL_HANDLE;
     VkPipeline skyPipeline_ = VK_NULL_HANDLE, terrainPipeline_ = VK_NULL_HANDLE,
-               waterPipeline_ = VK_NULL_HANDLE;
+               waterPipeline_ = VK_NULL_HANDLE, propPipeline_ = VK_NULL_HANDLE;
+
+    // Ground / prop textures.
+    Image textures_;
+    VkSampler sampler_ = VK_NULL_HANDLE;
+    VkDescriptorSetLayout setLayout_ = VK_NULL_HANDLE;
+    VkDescriptorPool descPool_ = VK_NULL_HANDLE;
+    VkDescriptorSet texSet_ = VK_NULL_HANDLE;
+
+    // Props: one mesh buffer for every type/LOD, and a pool of instance "slots", one per
+    // prop cell near the camera, in host-visible memory written directly by the CPU.
+    struct PropMeshRange { uint32_t firstIndex, indexCount; int32_t vertexOffset; };
+    PropMeshRange propMeshes_[kPropTypeCount][kPropLods]{};
+    Buffer propVB_, propIB_, instanceBuf_;
+    uint8_t* instanceMapped_ = nullptr;
+    uint32_t slotCapacity_ = 0;
+    struct ResidentCell {
+        int cx, cz;
+        uint32_t slot;
+        uint32_t ranges[kPropTypeCount * kPropSubBlockCount + 1];
+        Vec3 boundsMin, boundsMax;
+    };
+    std::vector<ResidentCell> resident_;
+    struct FreeSlot { uint32_t slot; uint64_t freedAt; };
+    std::vector<FreeSlot> freeSlots_;
+    Vegetation* vegetation_ = nullptr;
+    uint64_t frame_ = 0;
 
     Buffer terrainVB_, terrainIB_, waterVB_, waterIB_;
     struct Lod { uint32_t firstIndex, indexCount; };

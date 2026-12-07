@@ -27,6 +27,11 @@ installs from your browser if Android asks. New builds install over the old one.
 - One 28 x 28 km real-world tile around Sleeping Bear Dunes on Lake Michigan
   (`tools/make_tile.py`, data from AWS Terrain Tiles / USGS).
 - First-person walking, jumping, swimming, steep-slope blocking.
+- Painted ground textures (grass, dry meadow, forest floor, dirt, rock, sand, snow) blended
+  by slope, height and shoreline (`engine/textures.cpp`, `engine/shaders/terrain.frag`).
+- Forests of pines and broadleaf trees, bushes and rocks, placed from shared biome rules
+  (`engine/biome.cpp`, `engine/vegetation.cpp`). Trees sway in the wind, fade in at about
+  2 km, and block walking (trunks and big boulders).
 
 ## Layout
 

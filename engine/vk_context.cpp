@@ -3,6 +3,7 @@
 #include <cstring>
 
 #include "log.h"
+#include "textures.h"
 
 namespace rpg {
 
@@ -72,7 +73,14 @@ void VkContext::createDevice(VkSurfaceKHR surface, bool wantSwapchain) {
     std::vector<const char*> exts;
     if (wantSwapchain) exts.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
 
+    // Anisotropic filtering keeps ground textures sharp at shallow viewing angles.
+    VkPhysicalDeviceFeatures supported{}, enabled{};
+    vkGetPhysicalDeviceFeatures(physical, &supported);
+    anisotropy = supported.samplerAnisotropy == VK_TRUE;
+    enabled.samplerAnisotropy = supported.samplerAnisotropy;
+
     VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
+    dci.pEnabledFeatures = &enabled;
     dci.queueCreateInfoCount = 1;
     dci.pQueueCreateInfos = &qci;
     dci.enabledExtensionCount = (uint32_t)exts.size();
@@ -187,6 +195,77 @@ void VkContext::destroyImage(Image& img) {
     if (img.image) vkDestroyImage(device, img.image, nullptr);
     if (img.memory) vkFreeMemory(device, img.memory, nullptr);
     img = Image{};
+}
+
+Image VkContext::createTextureArray(const TextureArrayData& data) {
+    Image img;
+    const VkFormat format = VK_FORMAT_R8G8B8A8_SRGB;
+    VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    ici.imageType = VK_IMAGE_TYPE_2D;
+    ici.format = format;
+    ici.extent = {data.size, data.size, 1};
+    ici.mipLevels = data.mipLevels;
+    ici.arrayLayers = data.layers;
+    ici.samples = VK_SAMPLE_COUNT_1_BIT;
+    ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ici.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    VK_CHECK(vkCreateImage(device, &ici, nullptr, &img.image));
+    VkMemoryRequirements req;
+    vkGetImageMemoryRequirements(device, img.image, &req);
+    VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    mai.allocationSize = req.size;
+    mai.memoryTypeIndex = findMemoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    VK_CHECK(vkAllocateMemory(device, &mai, nullptr, &img.memory));
+    VK_CHECK(vkBindImageMemory(device, img.image, img.memory, 0));
+
+    Buffer staging = createBuffer(data.pixels.size(), VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                                  VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                      VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    void* mapped = nullptr;
+    VK_CHECK(vkMapMemory(device, staging.memory, 0, VK_WHOLE_SIZE, 0, &mapped));
+    std::memcpy(mapped, data.pixels.data(), data.pixels.size());
+    vkUnmapMemory(device, staging.memory);
+
+    std::vector<VkBufferImageCopy> regions;
+    for (uint32_t layer = 0; layer < data.layers; ++layer)
+        for (uint32_t mip = 0; mip < data.mipLevels; ++mip) {
+            uint32_t s = data.size >> mip;
+            if (s < 1) s = 1;
+            VkBufferImageCopy r{};
+            r.bufferOffset = data.offset(layer, mip);
+            r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, mip, layer, 1};
+            r.imageExtent = {s, s, 1};
+            regions.push_back(r);
+        }
+    immediate([&](VkCommandBuffer cmd) {
+        VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+        b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.image = img.image;
+        b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, data.mipLevels, 0, data.layers};
+        b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+                             0, nullptr, 0, nullptr, 1, &b);
+        vkCmdCopyBufferToImage(cmd, staging.buffer, img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                               (uint32_t)regions.size(), regions.data());
+        b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                             0, 0, nullptr, 0, nullptr, 1, &b);
+    });
+    destroyBuffer(staging);
+
+    VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    vci.image = img.image;
+    vci.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+    vci.format = format;
+    vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, data.mipLevels, 0, data.layers};
+    VK_CHECK(vkCreateImageView(device, &vci, nullptr, &img.view));
+    return img;
 }
 
 VkFormat VkContext::pickDepthFormat() const {
