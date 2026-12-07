@@ -24,7 +24,7 @@ using namespace rpg;
 namespace {
 
 constexpr int kFramesInFlight = 2;
-constexpr const char* kWorldFile = "michigan-v1.mwp";  // keep in sync with GameActivity.java
+constexpr const char* kWorldFile = "island-v1.mwp";  // keep in sync with GameActivity.java
 constexpr uint32_t kMaxRenderHeight = 1080;  // render below native res; Android upscales
 
 double nowSeconds() {

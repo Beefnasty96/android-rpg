@@ -2,8 +2,10 @@
 
 #include <zlib.h>
 
+#include <algorithm>
 #include <cstring>
 
+#include "biome.h"
 #include "log.h"
 
 namespace rpg {
@@ -20,7 +22,7 @@ struct Header {
     uint32_t reserved;
 };
 #pragma pack(pop)
-static_assert(sizeof(Header) == 64, "header layout must match tools/build_world.py");
+static_assert(sizeof(Header) == 64, "header layout must match tools/island/build_island.py");
 }  // namespace
 
 WorldPack::~WorldPack() { close(); }
@@ -39,11 +41,12 @@ bool WorldPack::open(const std::string& path) {
     }
     Header h;
     if (std::fread(&h, sizeof(h), 1, file_) != 1 || std::memcmp(h.magic, "MWP1", 4) != 0 ||
-        h.version != 1) {
+        (h.version != 1 && h.version != 2)) {
         LOGE("Not a world pack: %s", path.c_str());
         close();
         return false;
     }
+    version_ = (int)h.version;
     tileQuads_ = (int)h.tileQuads;
     spacing_ = h.spacing;
     tilesX_ = (int)h.tilesX;
@@ -80,24 +83,26 @@ bool WorldPack::loadTile(int tx, int tz, WorldTileData& out) {
     }
     const int side = tileQuads_ + 1;
     const size_t n = (size_t)side * side;
-    std::vector<uint16_t> raw(n * 2);
+    const int layers = version_ >= 2 ? 3 : 2;
+    std::vector<uint16_t> raw(n * layers);
     uLongf rawSize = (uLongf)(raw.size() * 2);
     if (uncompress((Bytef*)raw.data(), &rawSize, comp.data(), (uLong)comp.size()) != Z_OK ||
         rawSize != raw.size() * 2)
         return false;
     out.height.resize(n);
     out.water.resize(n);
+    out.region.assign(n, kRegionForest);
     // Rows are delta-coded: each value is stored as the difference from its left neighbour.
-    for (int layer = 0; layer < 2; ++layer) {
+    for (int layer = 0; layer < layers; ++layer) {
         const uint16_t* src = raw.data() + layer * n;
-        float* dst = layer == 0 ? out.height.data() : out.water.data();
         for (int r = 0; r < side; ++r) {
             uint16_t acc = 0;
             for (int c = 0; c < side; ++c) {
                 acc = (uint16_t)(acc + src[r * side + c]);
                 size_t i = (size_t)r * side + c;
-                if (layer == 0) dst[i] = base_ + acc * quant_;
-                else dst[i] = acc ? base_ + acc * quant_ : 0.0f;
+                if (layer == 0) out.height[i] = base_ + acc * quant_;
+                else if (layer == 1) out.water[i] = acc ? base_ + acc * quant_ : 0.0f;
+                else out.region[i] = (uint8_t)std::min<int>(acc, kRegionCount - 1);
             }
         }
     }

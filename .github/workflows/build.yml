@@ -6,7 +6,7 @@ on:
   push:
     branches: ["**"]
     paths-ignore:
-      - tools/build_world.py
+      - tools/island/**
       - .github/workflows/world.yml
   workflow_dispatch:
 

@@ -21,7 +21,7 @@ struct Player {
 
 class Game {
 public:
-    // packPath: the Michigan world pack (.mwp).
+    // packPath: the world pack (.mwp) from tools/island/build_island.py.
     bool init(const std::string& packPath);
     void update(float dt, const InputState& in);
     FrameInfo frame(float aspect) const;

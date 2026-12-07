@@ -23,7 +23,7 @@ Vec3 srgb(float r, float g, float b) {
 }  // namespace
 
 // The pack's spawn is a rough location. Pick the highest dry spot within ~2 km of it
-// that still has water within ~600 m: a bluff with a view, like the dunes over Lake Michigan.
+// that still has water within ~600 m: a lakeside rise with a view.
 DVec3 Game::findSpawn(const DVec3& near) {
     DVec3 best = near;
     float bestScore = -1e9f;
@@ -151,7 +151,7 @@ FrameInfo Game::frame(float aspect) const {
     Mat4 view = viewFromYawPitch(Vec3{0, 0, 0}, player_.yaw, player_.pitch);
     Mat4 proj = perspectiveReverseZ(70.0f * kPi / 180.0f, aspect, 0.1f);
     f.viewProj = proj * view;
-    // Late-afternoon sun from the south-west, over Lake Michigan.
+    // Late-afternoon sun from the south-west.
     f.sunDir = normalize(Vec3{-0.55f, 0.42f, 0.45f});
     f.fogColor = srgb(0.66f, 0.71f, 0.76f);
     f.zenithColor = srgb(0.33f, 0.50f, 0.74f);

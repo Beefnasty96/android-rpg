@@ -326,7 +326,9 @@ void Renderer::createPipelines() {
     std::vector<VkVertexInputAttributeDescription> ta = {
         {0, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(TerrainVertex, pos)},
         {1, 0, VK_FORMAT_R8G8B8A8_SNORM, offsetof(TerrainVertex, normal)},
-        {2, 0, VK_FORMAT_R8G8B8A8_UNORM, offsetof(TerrainVertex, material)}};
+        {2, 0, VK_FORMAT_R8G8B8A8_UNORM, offsetof(TerrainVertex, material)},
+        {3, 0, VK_FORMAT_R8G8B8A8_UNORM, offsetof(TerrainVertex, material2)},
+        {4, 0, VK_FORMAT_R8G8B8A8_UNORM, offsetof(TerrainVertex, material3)}};
     terrainPipeline_ = makePipeline(spv_terrain_vert, sizeof(spv_terrain_vert), spv_terrain_frag,
                                     sizeof(spv_terrain_frag), sceneLayout_, tb, ta, true, true, false);
 
@@ -648,7 +650,7 @@ void Renderer::drawProps(VkCommandBuffer cmd, const FrameInfo& f) {
     extractPlanes(f.viewProj, planes);
     const float sub = vegetation_->cellSize() / kPropSubBlocks;
     auto lodFor = [](PropType t, float d) {
-        if (t == kPropRock || t == kPropBush) return d < 90.0f ? 0 : 1;
+        if (isSmallProp(t)) return d < 90.0f ? 0 : 1;
         return d < 110.0f ? 0 : d < 450.0f ? 1 : 2;
     };
     // Boxes here are camera-relative, so the camera sits at the origin.
@@ -682,7 +684,7 @@ void Renderer::drawProps(VkCommandBuffer cmd, const FrameInfo& f) {
             if (cellD > maxD) continue;
             uint32_t tb = rc.ranges[t * kPropSubBlockCount], te = rc.ranges[(t + 1) * kPropSubBlockCount];
             if (tb == te) continue;
-            if (lodFor(type, cellD) == kPropLods - 1 || (type >= kPropBush && cellD > 90.0f)) {
+            if (lodFor(type, cellD) == kPropLods - 1 || (isSmallProp(type) && cellD > 90.0f)) {
                 // Whole cell is far: one draw for every instance of this type.
                 draw(type, lodFor(type, cellD), tb, te - tb, rc.slot);
                 continue;
