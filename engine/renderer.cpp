@@ -4,7 +4,10 @@
 #include <cmath>
 #include <cstring>
 
+#include "biome.h"
 #include "log.h"
+#include "shaders/gen/far_frag.h"
+#include "shaders/gen/far_vert.h"
 #include "shaders/gen/props_frag.h"
 #include "shaders/gen/props_vert.h"
 #include "shaders/gen/sky_frag.h"
@@ -72,6 +75,12 @@ void extractPlanes(const Mat4& m, Plane out[4]) {
         out[i] = {r3[0] + s * r[0], r3[1] + s * r[1], r3[2] + s * r[2], r3[3] + s * r[3]};
     }
 }
+
+struct FarVertex {
+    float pos[3];
+    int8_t normal[4];   // xyz normal, w: 127 = water
+    uint8_t color[4];   // sRGB albedo
+};
 
 constexpr uint32_t kPropSlots = 128;      // prop cells resident on the GPU at once
 constexpr int kNewCellsPerFrame = 2;      // spreads generation work over frames
@@ -326,7 +335,9 @@ void Renderer::createPipelines() {
     std::vector<VkVertexInputAttributeDescription> ta = {
         {0, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(TerrainVertex, pos)},
         {1, 0, VK_FORMAT_R8G8B8A8_SNORM, offsetof(TerrainVertex, normal)},
-        {2, 0, VK_FORMAT_R8G8B8A8_UNORM, offsetof(TerrainVertex, material)}};
+        {2, 0, VK_FORMAT_R8G8B8A8_UNORM, offsetof(TerrainVertex, material)},
+        {3, 0, VK_FORMAT_R8G8B8A8_UNORM, offsetof(TerrainVertex, material2)},
+        {4, 0, VK_FORMAT_R8G8B8A8_UNORM, offsetof(TerrainVertex, material3)}};
     terrainPipeline_ = makePipeline(spv_terrain_vert, sizeof(spv_terrain_vert), spv_terrain_frag,
                                     sizeof(spv_terrain_frag), sceneLayout_, tb, ta, true, true, false);
 
@@ -336,6 +347,14 @@ void Renderer::createPipelines() {
         {0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0}};
     waterPipeline_ = makePipeline(spv_water_vert, sizeof(spv_water_vert), spv_water_frag,
                                   sizeof(spv_water_frag), sceneLayout_, wb, wa, true, false, true);
+
+    std::vector<VkVertexInputBindingDescription> fb = {{0, sizeof(FarVertex), VK_VERTEX_INPUT_RATE_VERTEX}};
+    std::vector<VkVertexInputAttributeDescription> fa = {
+        {0, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(FarVertex, pos)},
+        {1, 0, VK_FORMAT_R8G8B8A8_SNORM, offsetof(FarVertex, normal)},
+        {2, 0, VK_FORMAT_R8G8B8A8_UNORM, offsetof(FarVertex, color)}};
+    farPipeline_ = makePipeline(spv_far_vert, sizeof(spv_far_vert), spv_far_frag, sizeof(spv_far_frag),
+                                sceneLayout_, fb, fa, true, true, false);
 
     std::vector<VkVertexInputBindingDescription> pb = {
         {0, sizeof(PropVertex), VK_VERTEX_INPUT_RATE_VERTEX},
@@ -371,6 +390,9 @@ void Renderer::uploadTerrain(const Terrain& t, Vegetation* vegetation) {
         for (uint32_t i = 0; i < kPropSlots; ++i) freeSlots_.push_back({kPropSlots - 1 - i, 0});
     }
     ctx_->destroyBuffer(terrainIB_);
+    ctx_->destroyBuffer(farVB_);
+    ctx_->destroyBuffer(farIB_);
+    farBlocks_.clear();
     for (GpuTile& g : gpuTiles_) {
         ctx_->destroyBuffer(g.vb);
         ctx_->destroyBuffer(g.wvb);
@@ -412,6 +434,167 @@ void Renderer::uploadTerrain(const Terrain& t, Vegetation* vegetation) {
                                           VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
     terrain_ = &t;
     syncTiles(true);
+    buildFarTerrain(t.overview());
+}
+
+// The far terrain mesh: every 2nd overview sample (~1 km), coloured by region, plus a wide
+// ring of open sea around the map so the horizon is water, not the edge of the world.
+void Renderer::buildFarTerrain(const WorldOverview& o) {
+    ctx_->destroyBuffer(farVB_);
+    ctx_->destroyBuffer(farIB_);
+    farBlocks_.clear();
+    if (o.width < 3 || o.height < 3) return;
+    const int stride = 2;
+    const int W = (o.width - 1) / stride + 1, H = (o.height - 1) / stride + 1;
+    const float sp = o.spacing * stride;
+    auto at = [&](const std::vector<float>& v, int x, int z) {
+        x = std::clamp(x, 0, W - 1);
+        z = std::clamp(z, 0, H - 1);
+        return v[(size_t)(z * stride) * o.width + x * stride];
+    };
+    auto surf = [&](int x, int z) { return std::max(at(o.height_, x, z), at(o.water, x, z)); };
+    // sRGB albedo per region, roughly matching the near ground textures from afar.
+    static const uint8_t kRegionColor[kRegionCount][3] = {
+        {60, 80, 90},     // ocean floor (unused: shown as water)
+        {222, 228, 234},  // arctic
+        {68, 94, 44},     // forest
+        {136, 140, 68},   // plains
+        {70, 80, 50},     // swamp
+        {110, 70, 120},   // mushroom forest
+        {206, 176, 120},  // desert
+        {46, 104, 46},    // jungle
+        {112, 104, 94},   // mountains
+    };
+    std::vector<FarVertex> verts;
+    verts.reserve((size_t)W * H + 8);
+    for (int z = 0; z < H; ++z)
+        for (int x = 0; x < W; ++x) {
+            float h = at(o.height_, x, z), w = at(o.water, x, z);
+            bool wet = w > h + 0.3f;
+            FarVertex v{};
+            v.pos[0] = x * sp;
+            v.pos[1] = wet ? w : h;
+            v.pos[2] = z * sp;
+            Vec3 n = wet ? Vec3{0, 1, 0}
+                         : normalize(Vec3{surf(x - 1, z) - surf(x + 1, z), 2 * sp, surf(x, z - 1) - surf(x, z + 1)});
+            v.normal[0] = (int8_t)(n.x * 127);
+            v.normal[1] = (int8_t)(n.y * 127);
+            v.normal[2] = (int8_t)(n.z * 127);
+            v.normal[3] = wet ? 127 : 0;
+            float c[3];
+            if (wet) {
+                bool sea = w < 1.0f;
+                c[0] = sea ? 18 : 22; c[1] = sea ? 52 : 60; c[2] = sea ? 70 : 74;
+            } else {
+                int r = o.region[(size_t)(z * stride) * o.width + x * stride];
+                for (int k = 0; k < 3; ++k) c[k] = kRegionColor[r][k];
+                // Bare rock on steep slopes, snow up high.
+                float rock = std::clamp((0.93f - n.y) / 0.12f, 0.0f, 1.0f);
+                if (r == kRegionArctic) rock *= 0.4f;
+                float snow = std::clamp((h - 2250.0f) / 300.0f, 0.0f, 1.0f) * (1.0f - 0.6f * rock);
+                for (int k = 0; k < 3; ++k) {
+                    c[k] += (kRegionColor[kRegionMountains][k] - c[k]) * rock;
+                    c[k] += (kRegionColor[kRegionArctic][k] - c[k]) * snow;
+                }
+            }
+            for (int k = 0; k < 3; ++k) v.color[k] = (uint8_t)std::clamp(c[k], 0.0f, 255.0f);
+            v.color[3] = 255;
+            verts.push_back(v);
+        }
+    std::vector<uint32_t> idx;
+    const int kBlock = 55;
+    for (int bz = 0; bz < H - 1; bz += kBlock)
+        for (int bx = 0; bx < W - 1; bx += kBlock) {
+            FarBlock b{(uint32_t)idx.size(), 0, Vec3{1e30f, 1e30f, 1e30f}, Vec3{-1e30f, -1e30f, -1e30f}};
+            for (int z = bz; z < std::min(bz + kBlock, H - 1); ++z)
+                for (int x = bx; x < std::min(bx + kBlock, W - 1); ++x) {
+                    uint32_t a = z * W + x, bb = a + 1, c = a + W, d = c + 1;
+                    uint32_t tri[6] = {a, bb, d, a, d, c};
+                    idx.insert(idx.end(), tri, tri + 6);
+                    for (uint32_t i : {a, d}) {
+                        const float* p = verts[i].pos;
+                        b.boundsMin = Vec3{std::min(b.boundsMin.x, p[0]), std::min(b.boundsMin.y, p[1]), std::min(b.boundsMin.z, p[2])};
+                        b.boundsMax = Vec3{std::max(b.boundsMax.x, p[0]), std::max(b.boundsMax.y, p[1]), std::max(b.boundsMax.z, p[2])};
+                    }
+                }
+            for (uint32_t i : {(uint32_t)(bz * W + bx), (uint32_t)(std::min(bz + kBlock, H - 1) * W + std::min(bx + kBlock, W - 1))}) {
+                const float* p = verts[i].pos;
+                b.boundsMin = Vec3{std::min(b.boundsMin.x, p[0]), b.boundsMin.y, std::min(b.boundsMin.z, p[2])};
+                b.boundsMax = Vec3{std::max(b.boundsMax.x, p[0]), b.boundsMax.y, std::max(b.boundsMax.z, p[2])};
+            }
+            b.indexCount = (uint32_t)idx.size() - b.firstIndex;
+            farBlocks_.push_back(b);
+        }
+    // Sea ring: an outer square 600 km beyond the map, joined to the map's edge.
+    const float x1 = (W - 1) * sp, z1 = (H - 1) * sp, m = 600000.0f;
+    const float ring[8][2] = {{0, 0}, {x1, 0}, {x1, z1}, {0, z1}, {-m, -m}, {x1 + m, -m}, {x1 + m, z1 + m}, {-m, z1 + m}};
+    uint32_t base = (uint32_t)verts.size();
+    for (auto& r : ring) {
+        FarVertex v{};
+        v.pos[0] = r[0];
+        v.pos[1] = 0.09f;
+        v.pos[2] = r[1];
+        v.normal[1] = 127;
+        v.normal[3] = 127;
+        v.color[0] = 18; v.color[1] = 52; v.color[2] = 70; v.color[3] = 255;
+        verts.push_back(v);
+    }
+    FarBlock rb{(uint32_t)idx.size(), 0, Vec3{-m, 0, -m}, Vec3{x1 + m, 1, z1 + m}};
+    for (int e = 0; e < 4; ++e) {
+        uint32_t a = base + e, b = base + (e + 1) % 4, c = base + 4 + e, d = base + 4 + (e + 1) % 4;
+        uint32_t tri[6] = {a, c, d, a, d, b};
+        idx.insert(idx.end(), tri, tri + 6);
+    }
+    rb.indexCount = (uint32_t)idx.size() - rb.firstIndex;
+    farBlocks_.push_back(rb);
+    farVB_ = ctx_->createDeviceBuffer(verts.data(), verts.size() * sizeof(FarVertex), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+    farIB_ = ctx_->createDeviceBuffer(idx.data(), idx.size() * sizeof(uint32_t), VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
+    LOGI("Far terrain: %dx%d vertices, %zu blocks", W, H, farBlocks_.size());
+}
+
+void Renderer::drawFarTerrain(VkCommandBuffer cmd, const FrameInfo& f) {
+    if (farBlocks_.empty() || f.fogEnd < 6000.0f) return;  // hidden in the fog when walking
+    ScenePC pc = scenePC(f);
+    setDrawOrigin(pc, f, DVec3{0, 0, 0});
+    // Hole where the detailed tiles are drawn: the full block of resident tiles around the
+    // camera, or just the camera's own tile while the neighbours are still uploading.
+    pc.texOrigin[0] = pc.texOrigin[1] = 1e9f;
+    pc.texOrigin[2] = pc.texOrigin[3] = -1e9f;
+    if (terrain_ && !gpuTiles_.empty()) {
+        const double ts = terrain_->tileSize();
+        int ctx = (int)std::floor(f.camWorld.x / ts), ctz = (int)std::floor(f.camWorld.z / ts);
+        auto uploaded = [&](int tx, int tz) {
+            if (tx < 0 || tz < 0 || tx >= terrain_->tilesX() || tz >= terrain_->tilesZ()) return true;
+            for (const GpuTile& g : gpuTiles_)
+                if (g.key == tz * terrain_->tilesX() + tx) return true;
+            return false;
+        };
+        bool all = true;
+        for (int dz = -1; dz <= 1; ++dz)
+            for (int dx = -1; dx <= 1; ++dx) all &= uploaded(ctx + dx, ctz + dz);
+        int r = all ? 1 : uploaded(ctx, ctz) ? 0 : -1;
+        if (r >= 0) {
+            // Slightly inside the tiles' edges so no sky shows through the seam.
+            pc.texOrigin[0] = (float)((ctx - r) * ts - f.camWorld.x) + 15.0f;
+            pc.texOrigin[1] = (float)((ctz - r) * ts - f.camWorld.z) + 15.0f;
+            pc.texOrigin[2] = (float)((ctx + r + 1) * ts - f.camWorld.x) - 15.0f;
+            pc.texOrigin[3] = (float)((ctz + r + 1) * ts - f.camWorld.z) - 15.0f;
+        }
+    }
+    Plane planes[4];
+    extractPlanes(f.viewProj, planes);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, farPipeline_);
+    vkCmdPushConstants(cmd, sceneLayout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
+                       sizeof(pc), &pc);
+    VkDeviceSize zero = 0;
+    vkCmdBindVertexBuffers(cmd, 0, 1, &farVB_.buffer, &zero);
+    vkCmdBindIndexBuffer(cmd, farIB_.buffer, 0, VK_INDEX_TYPE_UINT32);
+    Vec3 off{pc.offsetTime[0], pc.offsetTime[1], pc.offsetTime[2]};
+    for (const FarBlock& b : farBlocks_) {
+        if (!boxVisible(planes, add(b.boundsMin, off), add(b.boundsMax, off))) continue;
+        vkCmdDrawIndexed(cmd, b.indexCount, 1, b.firstIndex, 0, 0);
+        stats_.triangles += (int)b.indexCount / 3;
+    }
 }
 
 void Renderer::retire(Buffer& b) {
@@ -514,7 +697,9 @@ void Renderer::record(VkCommandBuffer cmd, VkFramebuffer fb, VkExtent2D extent, 
     Plane planes[4];
     extractPlanes(f.viewProj, planes);
     const VkShaderStageFlags stages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
-    const float maxDist = f.fogEnd + 200.0f;
+    drawFarTerrain(cmd, f);
+    // With far terrain behind them, all resident tiles are drawn (else the hole would show).
+    const float maxDist = farBlocks_.empty() ? f.fogEnd + 200.0f : 1e9f;
     if (!gpuTiles_.empty()) {
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, terrainPipeline_);
         vkCmdBindIndexBuffer(cmd, terrainIB_.buffer, 0, VK_INDEX_TYPE_UINT16);
@@ -648,7 +833,7 @@ void Renderer::drawProps(VkCommandBuffer cmd, const FrameInfo& f) {
     extractPlanes(f.viewProj, planes);
     const float sub = vegetation_->cellSize() / kPropSubBlocks;
     auto lodFor = [](PropType t, float d) {
-        if (t == kPropRock || t == kPropBush) return d < 90.0f ? 0 : 1;
+        if (isSmallProp(t)) return d < 90.0f ? 0 : 1;
         return d < 110.0f ? 0 : d < 450.0f ? 1 : 2;
     };
     // Boxes here are camera-relative, so the camera sits at the origin.
@@ -682,7 +867,7 @@ void Renderer::drawProps(VkCommandBuffer cmd, const FrameInfo& f) {
             if (cellD > maxD) continue;
             uint32_t tb = rc.ranges[t * kPropSubBlockCount], te = rc.ranges[(t + 1) * kPropSubBlockCount];
             if (tb == te) continue;
-            if (lodFor(type, cellD) == kPropLods - 1 || (type >= kPropBush && cellD > 90.0f)) {
+            if (lodFor(type, cellD) == kPropLods - 1 || (isSmallProp(type) && cellD > 90.0f)) {
                 // Whole cell is far: one draw for every instance of this type.
                 draw(type, lodFor(type, cellD), tb, te - tb, rc.slot);
                 continue;
@@ -709,6 +894,9 @@ void Renderer::destroy() {
     VkDevice dev = ctx_->device;
     vkDeviceWaitIdle(dev);
     ctx_->destroyBuffer(terrainIB_);
+    ctx_->destroyBuffer(farVB_);
+    ctx_->destroyBuffer(farIB_);
+    farBlocks_.clear();
     for (GpuTile& g : gpuTiles_) {
         ctx_->destroyBuffer(g.vb);
         ctx_->destroyBuffer(g.wvb);
@@ -733,6 +921,7 @@ void Renderer::destroy() {
     vkDestroyPipeline(dev, skyPipeline_, nullptr);
     vkDestroyPipeline(dev, terrainPipeline_, nullptr);
     vkDestroyPipeline(dev, waterPipeline_, nullptr);
+    vkDestroyPipeline(dev, farPipeline_, nullptr);
     vkDestroyPipelineLayout(dev, sceneLayout_, nullptr);
     vkDestroyPipelineLayout(dev, skyLayout_, nullptr);
     vkDestroyRenderPass(dev, renderPass_, nullptr);

@@ -1,6 +1,6 @@
-// Streaming heightfield terrain for the whole Michigan world.
+// Streaming heightfield terrain for the whole island world.
 //
-// The world pack (tools/build_world.py) stores 256 x 256 quad tiles at 30 m spacing
+// The world pack (tools/island/build_island.py) stores 256 x 256 quad tiles at 30 m spacing
 // (7.68 km per tile). Terrain keeps the tiles around the player in memory, loading new
 // ones on a background thread as the player moves, and builds their render meshes.
 //
@@ -37,7 +37,9 @@ constexpr double kTexturePeriod = 7680.0;
 struct TerrainVertex {
     float pos[3];         // x, z relative to the tile corner; y absolute height
     int8_t normal[4];     // xyz = normal (snorm), w = sand amount (snorm 0..127)
-    uint8_t material[4];  // unorm: x forest floor, y dry grass, z dirt, w unused (see biome.h)
+    uint8_t material[4];   // unorm: forest floor, dry grass, dirt, lush grass (see biome.h)
+    uint8_t material2[4];  // unorm: snow, desert sand, swamp mud, fungal moss
+    uint8_t material3[4];  // unorm: x bare rock, y region id / 255, zw unused
 };
 
 struct TerrainChunk {
@@ -56,6 +58,7 @@ struct TerrainTile {
     int side = 257;    // samples per side
     std::vector<float> height, water;
     std::vector<uint8_t> sand;
+    std::vector<uint8_t> region;  // Region id per sample
     // Mesh data for the renderer.
     std::vector<TerrainVertex> vertices;
     std::vector<TerrainChunk> chunks;
@@ -86,11 +89,14 @@ public:
     float waterAt(double x, double z) const;   // water surface height, or -1e9 when dry
     float sandAt(double x, double z) const;    // shoreline sand amount 0..1
     float slopeAt(double x, double z) const;   // 1 - normal.y: 0 flat, ~0.3 steep
+    uint8_t regionAt(double x, double z) const;  // Region id (biome.h) of the nearest sample
 
     DVec3 spawn() const;
     float spawnYaw() const { return spawnYaw_; }
 
     const std::unordered_map<int, std::shared_ptr<TerrainTile>>& tiles() const { return tiles_; }
+    // Low-resolution whole-island heights for the far distance (empty for older packs).
+    const WorldOverview& overview() const { return overview_; }
 
 private:
     int key(int tx, int tz) const { return tz * tilesX_ + tx; }
@@ -100,6 +106,7 @@ private:
     void workerLoop();
 
     WorldPack pack_;
+    WorldOverview overview_;
     float spacing_ = 30;
     double tileSize_ = 7680;
     int tileQuads_ = 256, tilesX_ = 0, tilesZ_ = 0;

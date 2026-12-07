@@ -57,6 +57,8 @@ private:
     void retire(Buffer& b);
     void drawProps(VkCommandBuffer cmd, const FrameInfo& f);
     void createPipelines();
+    void buildFarTerrain(const WorldOverview& o);
+    void drawFarTerrain(VkCommandBuffer cmd, const FrameInfo& f);
     VkPipeline makePipeline(const uint32_t* vs, size_t vsSize, const uint32_t* fs, size_t fsSize,
                             VkPipelineLayout layout,
                             const std::vector<VkVertexInputBindingDescription>& bindings,
@@ -68,7 +70,13 @@ private:
     VkRenderPass renderPass_ = VK_NULL_HANDLE;
     VkPipelineLayout sceneLayout_ = VK_NULL_HANDLE, skyLayout_ = VK_NULL_HANDLE;
     VkPipeline skyPipeline_ = VK_NULL_HANDLE, terrainPipeline_ = VK_NULL_HANDLE,
-               waterPipeline_ = VK_NULL_HANDLE, propPipeline_ = VK_NULL_HANDLE;
+               waterPipeline_ = VK_NULL_HANDLE, propPipeline_ = VK_NULL_HANDLE,
+               farPipeline_ = VK_NULL_HANDLE;
+
+    // Far terrain: the whole island at low detail, in blocks for frustum culling.
+    struct FarBlock { uint32_t firstIndex, indexCount; Vec3 boundsMin, boundsMax; };
+    Buffer farVB_, farIB_;
+    std::vector<FarBlock> farBlocks_;
 
     // Ground / prop textures.
     Image textures_;

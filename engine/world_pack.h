@@ -1,6 +1,7 @@
-// Reads the Michigan world pack (.mwp) written by tools/build_world.py: a grid of
+// Reads the world pack (.mwp) written by tools/island/build_island.py: a grid of
 // 256 x 256 quad terrain tiles (30 m spacing), each zlib-compressed on its own so the
-// game can load just the tiles around the player.
+// game can load just the tiles around the player. Version 2 packs also store a region
+// (biome) id per sample; version 1 packs read as all forest.
 #pragma once
 #include <cstdint>
 #include <cstdio>
@@ -10,9 +11,19 @@
 
 namespace rpg {
 
+// Whole-island overview at low resolution (for the far distance seen when flying).
+struct WorldOverview {
+    int width = 0, height = 0;
+    float spacing = 0;            // metres between samples
+    std::vector<float> height_;   // width * height samples, row-major (z rows)
+    std::vector<float> water;     // water surface, 0 = dry
+    std::vector<uint8_t> region;
+};
+
 struct WorldTileData {
     std::vector<float> height;  // (quads+1)^2 samples, metres above sea level
     std::vector<float> water;   // water surface height, 0 = dry
+    std::vector<uint8_t> region;  // Region id per sample (biome.h)
 };
 
 class WorldPack {
@@ -34,6 +45,8 @@ public:
 
     // Thread-safe. Returns false for missing tiles or read / decompression errors.
     bool loadTile(int tx, int tz, WorldTileData& out);
+    // False if the pack has no overview (older packs).
+    bool loadOverview(WorldOverview& out);
 
 private:
     struct Entry { uint64_t offset; uint32_t size; uint32_t flags; };
@@ -43,6 +56,8 @@ private:
     int tileQuads_ = 256, tilesX_ = 0, tilesZ_ = 0;
     float spacing_ = 30, base_ = 0, quant_ = 0.05f;
     float spawnX_ = 0, spawnZ_ = 0, spawnYaw_ = 0;
+    int version_ = 1;
+    uint32_t overviewOffset_ = 0;
 };
 
 }  // namespace rpg

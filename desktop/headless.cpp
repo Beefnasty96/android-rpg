@@ -1,5 +1,5 @@
 // Renders the world from a few camera positions into PPM images, no window needed.
-// Usage: rpg_screenshot terrain.mtl out_prefix [width height]
+// Usage: rpg_screenshot island-v1.mwp out_prefix [width height]
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -20,7 +20,7 @@ using namespace rpg;
 
 int main(int argc, char** argv) {
     if (argc < 3) {
-        std::fprintf(stderr, "usage: %s michigan.mwp out_prefix [w h]\n", argv[0]);
+        std::fprintf(stderr, "usage: %s island-v1.mwp out_prefix [w h]\n", argv[0]);
         return 1;
     }
     uint32_t W = argc > 4 ? (uint32_t)std::atoi(argv[3]) : 1280;
@@ -90,36 +90,95 @@ int main(int argc, char** argv) {
             }
         return best;
     };
-    auto forestAt = [&](double x, double z) {
-        return biomeAt((float)x, (float)z, T.slopeAt(x, z), T.sandAt(x, z), T.heightAt(x, z)).forest;
+    auto biomeHere = [&](double x, double z) {
+        return biomeAt((float)x, (float)z, T.slopeAt(x, z), T.sandAt(x, z), T.heightAt(x, z),
+                       (Region)T.regionAt(x, z));
     };
+    auto forestAt = [&](double x, double z) { return biomeHere(x, z).forest; };
+    // A spot inside the given region near a point on the map (fractions of the 840 km design
+    // square, as in tools/island/layout.py), scored by `extra`.
+    auto inRegion = [&](double fx, double fz, Region want, auto extra) {
+        DVec3 around{fx * 840000.0, 0, fz * 840000.0};
+        return find(around, [&](double x, double z, float h) {
+            return (T.regionAt(x, z) == want ? 10.0f : 0.0f) + extra(x, z, h);
+        });
+    };
+    auto flat = [&](double x, double z, float) { return -3 * T.slopeAt(x, z); };
+    auto high = [&](double, double, float h) { return h * 0.004f; };
 
     const DVec3 spawn = game.spawnPoint();
     const float sy = game.spawnYaw();
     DVec3 meadow = find(spawn, [&](double x, double z, float) {
         return -2 * forestAt(x, z) - 3 * T.slopeAt(x, z) - 2 * T.sandAt(x, z) + forestAt(x + 300, z);
     });
-    DVec3 beach = find(spawn, [&](double x, double z, float) { return T.sandAt(x, z) - T.slopeAt(x, z) * 2; });
-    // Landmarks across the state (game coordinates from tools/build_world.py's projection).
-    DVec3 mackinac = find(DVec3{474506, 0, 300415}, [&](double x, double z, float h) {
-        return T.sandAt(x, z) * 0.5f + h * 0.01f;
-    });
-    DVec3 porcupine = find(DVec3{93432, 0, 184499}, [&](double, double, float h) { return h; });
-    DVec3 pictured = find(DVec3{340932, 0, 215520}, [&](double x, double z, float h) {
-        return h * 0.02f - std::fabs(T.waterAt(x, z + 400) > 0 ? 0.0f : 3.0f);
-    });
+    DVec3 beach = find(DVec3{0.60 * 840000, 0, 0.93 * 840000},
+                       [&](double x, double z, float) { return T.sandAt(x, z) - T.slopeAt(x, z) * 2; });
+    DVec3 forest = inRegion(0.56, 0.31, kRegionForest, [&](double x, double z, float) { return forestAt(x, z) - T.slopeAt(x, z); });
+    DVec3 plains = inRegion(0.49, 0.50, kRegionPlains, flat);
+    DVec3 arctic = inRegion(0.52, 0.16, kRegionArctic, high);
+    DVec3 mountains = inRegion(0.355, 0.44, kRegionMountains, high);
+    DVec3 mushroom = inRegion(0.585, 0.53, kRegionMushroom, flat);
+    DVec3 swamp = inRegion(0.67, 0.65, kRegionSwamp, flat);
+    DVec3 desert = inRegion(0.56, 0.74, kRegionDesert, high);
+    DVec3 jungle = inRegion(0.55, 0.89, kRegionJungle, flat);
 
-    struct Shot { const char* name; DVec3 at; float yaw; float walk; float lift; float pitch; };
+    // A dry spot about 150 m from inland water (a pond, lake or stream), and the yaw that faces it.
+    auto inlandWater = [&](double x, double z) {
+        float w = T.waterAt(x, z);
+        return w > 2.0f && w > T.heightAt(x, z) + 0.3f;
+    };
+    auto byWater = [&](double fx, double fz, float& yaw) {
+        DVec3 at = find(DVec3{fx * 840000.0, 0, fz * 840000.0}, [&](double x, double z, float) {
+            int wet = 0;
+            for (int k = 0; k < 16; ++k) {
+                float a = k * kPi / 8;
+                wet += inlandWater(x + 150 * std::sin(a), z - 150 * std::cos(a));
+            }
+            return (wet >= 2 && wet <= 7 ? 5.0f : 0.0f) - T.slopeAt(x, z);
+        });
+        float sx = 0, sz = 0;
+        for (int k = 0; k < 16; ++k) {
+            float a = k * kPi / 8;
+            if (inlandWater(at.x + 150 * std::sin(a), at.z - 150 * std::cos(a))) { sx += std::sin(a); sz -= std::cos(a); }
+        }
+        yaw = std::atan2(sx, -sz);
+        return at;
+    };
+    float yPondF, yPondA, yCreek, yPondJ;
+    DVec3 pondForest = byWater(0.50, 0.33, yPondF);
+    DVec3 pondArctic = byWater(0.55, 0.18, yPondA);
+    DVec3 creekPlains = byWater(0.47, 0.47, yCreek);
+    DVec3 pondJungle = byWater(0.50, 0.86, yPondJ);
+
+    struct Shot { const char* name; DVec3 at; float yaw; float walk; float lift; float pitch; float flyAlt = 0; };
     const Shot shots[] = {
         {"spawn", spawn, sy, 0.0f, 0.0f, -0.05f},
         {"inland", spawn, sy + 3.1f, 0.0f, 0.0f, -0.05f},
         {"aerial", spawn, sy + 0.6f, 0.0f, 250.0f, -0.35f},
         {"meadow", meadow, kPi * 0.5f, 0.0f, 0.0f, -0.04f},
-        {"beach", beach, sy + 1.2f, 0.0f, 0.0f, -0.08f},
         {"edge", meadow, kPi * 0.5f, 240.0f, 0.0f, 0.02f},
-        {"mackinac", mackinac, kPi * 0.6f, 0.0f, 60.0f, -0.08f},
-        {"porcupine", porcupine, -kPi * 0.5f, 0.0f, 20.0f, -0.10f},
-        {"pictured_rocks", pictured, kPi, 0.0f, 30.0f, -0.12f},
+        {"beach", beach, 0.0f, 0.0f, 0.0f, -0.08f},
+        {"forest", forest, 0.4f, 0.0f, 0.0f, -0.03f},
+        {"plains", plains, -kPi * 0.5f, 0.0f, 3.0f, -0.04f},
+        {"arctic", arctic, 1.0f, 0.0f, 2.0f, -0.08f},
+        {"mountains", mountains, kPi * 0.5f, 0.0f, 2.0f, -0.10f},
+        {"mushroom", mushroom, 2.0f, 0.0f, 0.0f, 0.05f},
+        {"mushroom_aerial", mushroom, 2.0f, 0.0f, 120.0f, -0.30f},
+        {"swamp", swamp, 0.8f, 0.0f, 0.0f, -0.04f},
+        {"swamp_aerial", swamp, 0.8f, 0.0f, 80.0f, -0.35f},
+        {"mountains_far", mountains, -kPi * 0.5f, 0.0f, 2.0f, -0.05f},
+        {"desert", desert, 2.5f, 0.0f, 2.0f, -0.06f},
+        {"jungle", jungle, 0.0f, 0.0f, 0.0f, 0.04f},
+        {"jungle_aerial", jungle, 0.0f, 0.0f, 150.0f, -0.30f},
+        {"water_forest", pondForest, yPondF, 0.0f, 0.0f, -0.06f},
+        {"water_forest_aerial", pondForest, yPondF, 0.0f, 300.0f, -0.45f},
+        {"water_arctic", pondArctic, yPondA, 0.0f, 2.0f, -0.06f},
+        {"water_plains", creekPlains, yCreek, 0.0f, 2.0f, -0.06f},
+        {"water_plains_aerial", creekPlains, yCreek, 0.0f, 300.0f, -0.45f},
+        {"water_jungle", pondJungle, yPondJ, 0.0f, 0.0f, -0.04f},
+        {"fly_low", spawn, sy + 2.5f, 0.0f, 0.0f, -0.12f, 400.0f},
+        {"fly_high", spawn, sy + 2.5f, 0.0f, 0.0f, -0.25f, 3000.0f},
+        {"fly_very_high", DVec3{0.45 * 840000, 0, 0.62 * 840000}, 0.0f, 0.0f, 0.0f, -0.55f, 12000.0f},
     };
     InputState idle;
     for (const Shot& s : shots) {
@@ -128,6 +187,8 @@ int main(int argc, char** argv) {
         p.yaw = s.yaw;
         p.pitch = s.pitch;
         stream(p.pos.x, p.pos.z);
+        p.flying = s.flyAlt > 0;
+        if (p.flying) p.pos.y = T.heightAt(p.pos.x, p.pos.z) + s.flyAlt;
         for (int i = 0; i < 4; ++i) game.update(0.05f, idle);  // settle on the ground
         if (s.walk > 0) {
             InputState walk;

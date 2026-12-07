@@ -38,6 +38,7 @@ bool Terrain::open(const std::string& path) {
     spawnYaw_ = pack_.spawnYaw();
     if (std::fabs(tileSize_ - kTexturePeriod) > 1e-3)
         LOGE("Tile size %.1f m differs from the texture period; textures will seam", tileSize_);
+    if (!pack_.loadOverview(overview_)) LOGI("World pack has no overview: no far terrain");
     worker_ = std::thread([this] { workerLoop(); });
     return true;
 }
@@ -177,6 +178,15 @@ float Terrain::sandAt(double wx, double wz) const {
            (s(x0, z0 + 1) * (1 - tx) + s(x0 + 1, z0 + 1) * tx) * tz;
 }
 
+uint8_t Terrain::regionAt(double wx, double wz) const {
+    int gx = std::clamp((int)std::lround(wx / spacing_), 0, tilesX_ * tileQuads_);
+    int gz = std::clamp((int)std::lround(wz / spacing_), 0, tilesZ_ * tileQuads_);
+    int tx = std::min(gx / tileQuads_, tilesX_ - 1), tz = std::min(gz / tileQuads_, tilesZ_ - 1);
+    const TerrainTile* t = tileAt(tx, tz);
+    if (!t) return kRegionOcean;
+    return t->region[(size_t)(gz - tz * tileQuads_) * t->side + (gx - tx * tileQuads_)];
+}
+
 float Terrain::slopeAt(double wx, double wz) const {
     float e = spacing_;
     float dx = heightAt(wx + e, wz) - heightAt(wx - e, wz);
@@ -207,6 +217,7 @@ std::shared_ptr<TerrainTile> Terrain::buildTile(int tx, int tz) {
     t.side = S;
     t.height = std::move(data.height);
     t.water = std::move(data.water);
+    t.region = std::move(data.region);
     const size_t n = (size_t)S * S;
     auto H = [&](int x, int z) {
         return t.height[(size_t)std::clamp(z, 0, S - 1) * S + std::clamp(x, 0, S - 1)];
@@ -215,20 +226,33 @@ std::shared_ptr<TerrainTile> Terrain::buildTile(int tx, int tz) {
         return t.water[(size_t)std::clamp(z, 0, S - 1) * S + std::clamp(x, 0, S - 1)];
     };
 
-    // Sand on low shores: dry land within ~2 samples of water and only a few metres above it.
+    // Sand on low shores: dry land within ~2 samples of the sea and only a few metres above
+    // it. Ponds, lakes and streams (water above sea level) get only a thin, patchy strip, so
+    // most inland shores stay grassy.
     t.sand.assign(n, 0);
     for (int z = 0; z < S; ++z)
         for (int x = 0; x < S; ++x) {
-            float lvl = 0;
+            float sea = 0, inland = 0;
             for (int dz = -2; dz <= 2; ++dz)
-                for (int dx = -2; dx <= 2; ++dx) lvl = std::max(lvl, W(x + dx, z + dz));
-            if (lvl <= 0) continue;
-            float s = std::clamp(1.0f - (H(x, z) - lvl) / 6.0f, 0.0f, 1.0f);
+                for (int dx = -2; dx <= 2; ++dx) {
+                    float w = W(x + dx, z + dz);
+                    if (w <= 0) continue;
+                    if (w < 1.0f) sea = std::max(sea, w);
+                    else if (std::abs(dx) <= 1 && std::abs(dz) <= 1) inland = std::max(inland, w);
+                }
+            float s = 0;
+            if (sea > 0) s = std::clamp(1.0f - (H(x, z) - sea) / 6.0f, 0.0f, 1.0f);
+            if (inland > 0) s = std::max(s, 0.45f * std::clamp(1.0f - (H(x, z) - inland) / 2.0f, 0.0f, 1.0f));
+            if (s <= 0) continue;
+            // Swamp pools and the mushroom crater lake have muddy, mossy edges, not beaches.
+            uint8_t reg = t.region[(size_t)z * S + x];
+            if (reg == kRegionSwamp || reg == kRegionMushroom) s *= 0.25f;
             t.sand[(size_t)z * S + x] = (uint8_t)(s * 127);
         }
 
-    // Ground materials (forest floor, dry grass, dirt) from the shared biome rules.
-    std::vector<uint8_t> material(n * 4, 0);
+    // Ground materials from the shared biome rules (12 bytes per sample: material,
+    // material2, material3 of TerrainVertex).
+    std::vector<uint8_t> material(n * 12, 0);
     for (int z = 0; z < S; ++z)
         for (int x = 0; x < S; ++x) {
             float dx = H(x + 1, z) - H(x - 1, z);
@@ -236,10 +260,11 @@ std::shared_ptr<TerrainTile> Terrain::buildTile(int tx, int tz) {
             float ny = normalize(Vec3{-dx, 2.0f * spacing_, -dz}).y;
             size_t i = (size_t)z * S + x;
             Biome b = biomeAt((float)(t.origin.x + x * spacing_), (float)(t.origin.z + z * spacing_),
-                              1.0f - ny, t.sand[i] / 127.0f, t.height[i]);
-            material[i * 4 + 0] = (uint8_t)std::lround(b.forest * 255);
-            material[i * 4 + 1] = (uint8_t)std::lround(b.dry * 255);
-            material[i * 4 + 2] = (uint8_t)std::lround(b.dirt * 255);
+                              1.0f - ny, t.sand[i] / 127.0f, t.height[i], (Region)t.region[i]);
+            const float vals[12] = {b.forest, b.dry, b.dirt, b.lush, b.snow, b.desert, b.mud, b.fungal,
+                                    b.rocky, t.region[i] / 255.0f, 0, 0};
+            for (int k = 0; k < 12; ++k)
+                material[i * 12 + k] = (uint8_t)std::lround(std::clamp(vals[k], 0.0f, 1.0f) * 255);
         }
 
     // Terrain chunks.
@@ -257,7 +282,10 @@ std::shared_ptr<TerrainTile> Terrain::buildTile(int tx, int tz) {
         v.normal[1] = (int8_t)std::lround(nn.y * 127);
         v.normal[2] = (int8_t)std::lround(nn.z * 127);
         v.normal[3] = (int8_t)t.sand[(size_t)sz * S + sx];
-        std::memcpy(v.material, &material[((size_t)sz * S + sx) * 4], 4);
+        const uint8_t* m = &material[((size_t)sz * S + sx) * 12];
+        std::memcpy(v.material, m, 4);
+        std::memcpy(v.material2, m + 4, 4);
+        std::memcpy(v.material3, m + 8, 4);
         return v;
     };
     const int chunks = tileQuads_ / kChunkQuads;

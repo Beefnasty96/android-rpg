@@ -16,6 +16,7 @@ constexpr float kJumpSpeed = 6.0f;
 constexpr float kStickTurnRate = 2.6f;  // rad/s at full stick
 constexpr float kSwimDepth = 1.3f;      // water deeper than this means swimming
 constexpr float kPlayerRadius = 0.35f;  // for bumping into tree trunks and boulders
+constexpr float kFlyCeiling = 20000.0f;  // metres above sea level
 
 Vec3 srgb(float r, float g, float b) {
     return {std::pow(r, 2.2f), std::pow(g, 2.2f), std::pow(b, 2.2f)};
@@ -23,7 +24,7 @@ Vec3 srgb(float r, float g, float b) {
 }  // namespace
 
 // The pack's spawn is a rough location. Pick the highest dry spot within ~2 km of it
-// that still has water within ~600 m: a bluff with a view, like the dunes over Lake Michigan.
+// that still has water within ~600 m: a lakeside rise with a view.
 DVec3 Game::findSpawn(const DVec3& near) {
     DVec3 best = near;
     float bestScore = -1e9f;
@@ -84,6 +85,22 @@ void Game::update(float dt, const InputState& in) {
     if (mag > 1) { mx /= mag; my /= mag; }
     Vec3 fwd{std::sin(p.yaw), 0, -std::cos(p.yaw)};
     Vec3 right{std::cos(p.yaw), 0, std::sin(p.yaw)};
+
+    if (in.flyToggle) {
+        p.flying = !p.flying;
+        p.vy = 0;
+        if (p.flying) {
+            p.pos.y += 2.0;  // lift off
+        } else if (p.altitude > 20.0f) {
+            // Landing from high up: drop straight down rather than a long fall.
+            float floor = std::max(terrain_.heightAt(p.pos.x, p.pos.z), terrain_.waterAt(p.pos.x, p.pos.z));
+            p.pos.y = floor + 1.0f;
+        }
+    }
+    if (p.flying) {
+        flyUpdate(dt, in, mx, my, fwd, right);
+        return;
+    }
     float speed = in.travel ? kTravelSpeed : p.swimming ? kSwimSpeed
                 : in.sprint ? kSprintSpeed : kWalkSpeed;
     if (in.travel && p.swimming) speed = kTravelSpeed;
@@ -115,6 +132,7 @@ void Game::update(float dt, const InputState& in) {
 
     float waterLevel = terrain_.waterAt(p.pos.x, p.pos.z);
     p.swimming = waterLevel - ground > kSwimDepth;
+    p.altitude = 0;
 
     if (p.swimming) {
         // Float with the head above the surface.
@@ -143,6 +161,33 @@ void Game::update(float dt, const InputState& in) {
     }
 }
 
+// Flying: no gravity, the stick moves where the camera looks (look down to dive, up to
+// climb), and speed grows with height so the whole island is reachable in minutes.
+void Game::flyUpdate(float dt, const InputState& in, float mx, float my, const Vec3& fwd, const Vec3& right) {
+    Player& p = player_;
+    float cp = std::cos(p.pitch), spch = std::sin(p.pitch);
+    Vec3 look{fwd.x * cp, spch, fwd.z * cp};
+    float speed = std::clamp(12.0f + p.altitude * 0.7f, 12.0f, 3000.0f);
+    if (in.sprint) speed *= 3.0f;
+    if (in.travel) speed *= 6.0f;
+    float up = (in.ascend ? 1.0f : 0.0f) - (in.descend ? 1.0f : 0.0f);
+    Vec3 v = look * (my * speed) + right * (mx * speed);
+    v.y += up * speed * 0.6f;
+    DVec3 next = p.pos + DVec3{v.x * dt, v.y * dt, v.z * dt};
+    next.x = std::clamp(next.x, 1.0, terrain_.sizeX() - 1.0);
+    next.z = std::clamp(next.z, 1.0, terrain_.sizeZ() - 1.0);
+    terrain_.update(next.x, next.z);
+    terrain_.ensureLoaded(next.x, next.z);
+    float ground = terrain_.heightAt(next.x, next.z);
+    float floor = std::max(ground, terrain_.waterAt(next.x, next.z)) + 0.5f;
+    next.y = std::clamp(next.y, (double)floor, (double)kFlyCeiling);
+    p.pos = next;
+    p.altitude = (float)(p.pos.y - floor);
+    p.onGround = false;
+    p.swimming = false;
+    p.vy = 0;
+}
+
 FrameInfo Game::frame(float aspect) const {
     FrameInfo f;
     // Rendering is camera-relative: the view matrix puts the camera at the origin and
@@ -151,13 +196,19 @@ FrameInfo Game::frame(float aspect) const {
     Mat4 view = viewFromYawPitch(Vec3{0, 0, 0}, player_.yaw, player_.pitch);
     Mat4 proj = perspectiveReverseZ(70.0f * kPi / 180.0f, aspect, 0.1f);
     f.viewProj = proj * view;
-    // Late-afternoon sun from the south-west, over Lake Michigan.
+    // Late-afternoon sun from the south-west.
     f.sunDir = normalize(Vec3{-0.55f, 0.42f, 0.45f});
     f.fogColor = srgb(0.66f, 0.71f, 0.76f);
     f.zenithColor = srgb(0.33f, 0.50f, 0.74f);
     f.time = time_;
     f.fogStart = 300.0f;
     f.fogEnd = 4000.0f;
+    if (player_.flying) {
+        // The view opens up while flying, more the higher you go (far terrain fills it in).
+        float h = std::max(player_.altitude, 0.0f);
+        f.fogEnd = std::min(25000.0f + h * 40.0f, 400000.0f);
+        f.fogStart = f.fogEnd * 0.2f;
+    }
     return f;
 }
 

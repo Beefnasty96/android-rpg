@@ -145,12 +145,59 @@ void addBlob(Part& part, int subdiv, Vec3 center, Vec3 radius, float lump, uint3
     for (auto& tri : f) part.tri(p[tri[0]], p[tri[1]], p[tri[2]], ao[tri[0]], ao[tri[1]], ao[tri[2]]);
 }
 
+// Cylinder between two points (branches, cactus arms).
+void addLimb(Part& part, int sides, Vec3 a, Vec3 b, float ra, float rb, float aoA = 0.6f, float aoB = 0.8f) {
+    Vec3 d = normalize(b - a);
+    Vec3 ref = std::fabs(d.y) > 0.9f ? Vec3{1, 0, 0} : Vec3{0, 1, 0};
+    Vec3 s = normalize(cross(d, ref)), u = normalize(cross(s, d));
+    for (int i = 0; i < sides; ++i) {
+        float a0 = i * 2 * kPi / sides, a1 = (i + 1) * 2 * kPi / sides;
+        Vec3 o0 = s * std::cos(a0) + u * std::sin(a0), o1 = s * std::cos(a1) + u * std::sin(a1);
+        part.tri(a + o0 * ra, b + o0 * rb, b + o1 * rb, aoA, aoB, aoB);
+        part.tri(a + o0 * ra, b + o1 * rb, a + o1 * ra, aoA, aoB, aoA);
+    }
+}
+
+// Mushroom cap: a dome on top, a darker gilled underside.
+void addCap(Part& top, Part& gills, int sides, Vec3 c, float radius, float height, uint32_t seed) {
+    const int rings = 3;
+    std::vector<Vec3> prev(sides, c + Vec3{0, height, 0});
+    for (int r = 1; r <= rings; ++r) {
+        float t = r / (float)rings;
+        std::vector<Vec3> ring(sides);
+        for (int i = 0; i < sides; ++i) {
+            float a = i * 2 * kPi / sides;
+            float rr = radius * std::sin(t * kPi * 0.5f) * (0.92f + 0.16f * hash01(i, r, seed));
+            float y = height * std::cos(t * kPi * 0.5f) - (r == rings ? height * 0.15f : 0.0f);
+            ring[i] = c + Vec3{std::cos(a) * rr, y, std::sin(a) * rr};
+        }
+        for (int i = 0; i < sides; ++i) {
+            int j = (i + 1) % sides;
+            if (r == 1) top.tri(prev[0], ring[j], ring[i], 1.0f);
+            else {
+                top.tri(prev[i], ring[j], ring[i], 1.0f - t * 0.2f);
+                top.tri(prev[i], prev[j], ring[j], 1.0f - t * 0.2f);
+            }
+        }
+        prev = ring;
+    }
+    Vec3 under = c + Vec3{0, height * 0.05f, 0};
+    for (int i = 0; i < sides; ++i) gills.tri(prev[i], prev[(i + 1) % sides], under, 0.8f, 0.8f, 0.3f);
+}
+
 const RGB kPineNeedles{0.25f, 0.34f, 0.24f};
 const RGB kPineBark{0.62f, 0.46f, 0.38f};
 const RGB kLeaves{0.32f, 0.40f, 0.21f};
 const RGB kMapleBark{0.38f, 0.33f, 0.28f};
 const RGB kBushLeaves{0.34f, 0.42f, 0.23f};
 const RGB kRockColor{0.73f, 0.73f, 0.73f};  // x2 in the shader = the rock texture's own colour
+const RGB kMushStalk{0.64f, 0.60f, 0.54f};
+const RGB kMushCap{0.56f, 0.40f, 0.64f};
+const RGB kMushGills{0.40f, 0.32f, 0.38f};
+const RGB kJungleBark{0.50f, 0.44f, 0.36f};
+const RGB kJungleLeaves{0.22f, 0.36f, 0.15f};
+const RGB kDeadBark{0.44f, 0.42f, 0.38f};
+const RGB kCactus{0.40f, 0.52f, 0.30f};
 
 void buildPine(PropMesh& m, int lod) {
     Part bark(kPineBark, kTexBark), needles(kPineNeedles, kTexFoliage);
@@ -231,6 +278,95 @@ void buildRock(PropMesh& m, int lod) {
     stone.emit(m, false);  // faceted
 }
 
+void buildMushroom(PropMesh& m, int lod) {
+    Part stalk(kMushStalk, kTexBark), cap(kMushCap, kTexFoliage), gills(kMushGills, kTexFoliage);
+    int sides = lod == 0 ? 12 : lod == 1 ? 8 : 6;
+    // A slightly curving stalk that flares at the base.
+    Vec3 p0{0, -1.0f, 0}, p1{0.2f, 3.0f, 0.1f}, p2{0.6f, 7.0f, 0.3f}, p3{0.7f, 9.0f, 0.35f};
+    addLimb(stalk, sides, p0, Vec3{0, 0.6f, 0}, 1.3f, 0.75f, 0.5f, 0.7f);
+    addLimb(stalk, sides, Vec3{0, 0.6f, 0}, p1, 0.75f, 0.6f, 0.7f, 0.8f);
+    addLimb(stalk, sides, p1, p2, 0.6f, 0.5f, 0.8f, 0.6f);
+    addLimb(stalk, sides, p2, p3, 0.5f, 0.45f, 0.6f, 0.4f);
+    addCap(cap, gills, lod == 0 ? 16 : lod == 1 ? 10 : 7, p3 + Vec3{0, -0.6f, 0}, 5.2f, 2.6f, 700u);
+    if (lod == 0) {
+        // A small companion cap low on the stalk, like a shelf fungus.
+        addCap(cap, gills, 8, Vec3{0.9f, 3.4f, 0.4f}, 1.3f, 0.6f, 701u);
+    }
+    stalk.emit(m, true);
+    Vec3 top = p3;
+    cap.emit(m, true, &top, 0.3f);
+    gills.emit(m, false);
+}
+
+void buildJungleTree(PropMesh& m, int lod) {
+    Part bark(kJungleBark, kTexBark), leaves(kJungleLeaves, kTexFoliage);
+    Vec3 crown{0.6f, 18.5f, 0.2f};
+    int sides = lod == 0 ? 7 : lod == 1 ? 5 : 3;
+    Vec3 lean{0.8f, 0, 0.3f};
+    // Buttress roots and a tall, slender trunk.
+    if (lod == 0)
+        for (int k = 0; k < 4; ++k) {
+            float a = k * kPi * 0.5f + 0.4f;
+            addLimb(bark, 3, Vec3{std::cos(a) * 1.6f, -0.5f, std::sin(a) * 1.6f}, Vec3{0, 2.6f, 0}, 0.25f, 0.1f);
+        }
+    addTrunk(bark, sides, -1.0f, 18.0f, 0.65f, 0.28f, lean);
+    int blobs = lod == 0 ? 4 : lod == 1 ? 2 : 1;
+    const Vec3 at[4] = {{0.6f, 19.0f, 0.2f}, {3.6f, 17.6f, 1.6f}, {-2.6f, 18.0f, -1.8f}, {1.2f, 17.4f, -3.2f}};
+    const float rad[4] = {5.0f, 3.4f, 3.6f, 3.0f};
+    for (int k = 0; k < blobs; ++k) {
+        float r = blobs == 1 ? 6.5f : blobs == 2 ? (k ? 4.0f : 5.8f) : rad[k];
+        addBlob(leaves, lod == 2 ? 0 : 1, at[k], {r, r * 0.42f, r}, 0.35f, 800u + k, 0.35f, 1.0f);
+    }
+    if (lod == 0) {
+        addLimb(bark, 3, Vec3{0.7f, 15.5f, 0.25f}, at[1], 0.18f, 0.08f);
+        addLimb(bark, 3, Vec3{0.7f, 16.0f, 0.25f}, at[2], 0.18f, 0.08f);
+        addLimb(bark, 3, Vec3{0.7f, 15.0f, 0.25f}, at[3], 0.16f, 0.07f);
+    }
+    bark.emit(m, true);
+    leaves.emit(m, true, &crown, 0.6f);
+}
+
+void buildDeadTree(PropMesh& m, int lod) {
+    Part bark(kDeadBark, kTexBark);
+    int sides = lod == 0 ? 6 : 4;
+    Vec3 lean{1.0f, 0, -0.4f};
+    addTrunk(bark, sides, -1.0f, 8.5f, 0.55f, 0.14f, lean);
+    if (lod < 2) {
+        const Vec3 base[5] = {{0.3f, 4.0f, -0.1f}, {0.5f, 5.2f, -0.2f}, {0.7f, 6.3f, -0.3f},
+                              {0.4f, 4.6f, -0.15f}, {0.8f, 7.2f, -0.3f}};
+        const Vec3 tip[5] = {{-2.6f, 6.8f, 0.8f}, {2.8f, 7.6f, 1.2f}, {0.2f, 9.6f, -2.4f},
+                             {2.0f, 5.6f, -2.2f}, {2.2f, 9.8f, 0.4f}};
+        int n = lod == 0 ? 5 : 3;
+        for (int k = 0; k < n; ++k) {
+            addLimb(bark, 3, base[k], tip[k], 0.17f, 0.04f);
+            if (lod == 0) {
+                // Twigs off each branch.
+                Vec3 mid = base[k] + (tip[k] - base[k]) * 0.6f;
+                addLimb(bark, 3, mid, mid + Vec3{0.6f, 1.2f, -0.5f + k * 0.25f}, 0.06f, 0.02f);
+            }
+        }
+    }
+    bark.emit(m, true);
+}
+
+void buildCactus(PropMesh& m, int lod) {
+    Part body(kCactus, kTexBark);
+    int sides = lod == 0 ? 8 : 5;
+    addLimb(body, sides, Vec3{0, -0.5f, 0}, Vec3{0, 4.6f, 0}, 0.38f, 0.32f, 0.6f, 0.9f);
+    addBlob(body, 0, Vec3{0, 4.6f, 0}, {0.32f, 0.3f, 0.32f}, 0.0f, 950u, 0.9f, 1.0f);
+    // Two arms: out, then up.
+    const Vec3 at[2] = {{0, 1.9f, 0}, {0, 2.7f, 0}};
+    const Vec3 dir[2] = {{1, 0, 0.2f}, {-0.9f, 0, -0.3f}};
+    for (int k = 0; k < 2; ++k) {
+        Vec3 elbow = at[k] + dir[k] * 0.9f + Vec3{0, 0.25f, 0};
+        Vec3 top = elbow + Vec3{0, k ? 1.3f : 1.7f, 0};
+        addLimb(body, sides, at[k], elbow, 0.22f, 0.2f, 0.6f, 0.8f);
+        addLimb(body, sides, elbow, top, 0.2f, 0.18f, 0.8f, 0.95f);
+        if (lod == 0) addBlob(body, 0, top, {0.18f, 0.16f, 0.18f}, 0.0f, 951u + k, 0.9f, 1.0f);
+    }
+    body.emit(m, true);
+}
+
 }  // namespace
 
 void buildPropMeshes(PropMesh meshes[kPropTypeCount][kPropLods]) {
@@ -239,6 +375,14 @@ void buildPropMeshes(PropMesh meshes[kPropTypeCount][kPropLods]) {
         meshes[kPropBroadleaf][lod] = {};
         meshes[kPropBush][lod] = {};
         meshes[kPropRock][lod] = {};
+        meshes[kPropMushroom][lod] = {};
+        meshes[kPropJungleTree][lod] = {};
+        meshes[kPropDeadTree][lod] = {};
+        meshes[kPropCactus][lod] = {};
+        buildMushroom(meshes[kPropMushroom][lod], lod);
+        buildJungleTree(meshes[kPropJungleTree][lod], lod);
+        buildDeadTree(meshes[kPropDeadTree][lod], lod);
+        buildCactus(meshes[kPropCactus][lod], lod);
         buildPine(meshes[kPropPine][lod], lod);
         buildBroadleaf(meshes[kPropBroadleaf][lod], lod);
         buildBush(meshes[kPropBush][lod], lod);
@@ -258,7 +402,11 @@ constexpr size_t kMaxCachedCells = 260;
 float Vegetation::drawDistance(PropType t) {
     switch (t) {
         case kPropPine:
-        case kPropBroadleaf: return 2000.0f;
+        case kPropBroadleaf:
+        case kPropMushroom:
+        case kPropJungleTree: return 2000.0f;
+        case kPropDeadTree: return 1500.0f;
+        case kPropCactus: return 700.0f;
         case kPropBush: return 500.0f;
         default: return 800.0f;
     }
@@ -325,7 +473,13 @@ void Vegetation::generate(PropCell& c) const {
     placed.reserve(1024);
     uint32_t rocks = 0, rockCap = (uint32_t)(perSide_ * perSide_ / 4);
     float minY = 1e9f, maxY = -1e9f;
-    const float heights[kPropTypeCount] = {18.0f, 15.0f, 2.5f, 2.0f};
+    const float heights[kPropTypeCount] = {18.0f, 15.0f, 2.5f, 2.0f, 12.0f, 22.0f, 10.5f, 6.0f};
+
+    auto setTint = [](PropInstance& in, float r, float g, float b) {
+        in.tint[0] = (uint8_t)std::clamp(r * 128.0f, 0.0f, 255.0f);
+        in.tint[1] = (uint8_t)std::clamp(g * 128.0f, 0.0f, 255.0f);
+        in.tint[2] = (uint8_t)std::clamp(b * 128.0f, 0.0f, 255.0f);
+    };
 
     for (int j = 0; j < perSide_; ++j)
         for (int i = 0; i < perSide_; ++i) {
@@ -337,42 +491,104 @@ void Vegetation::generate(PropCell& c) const {
             if (t.waterAt(wox + x, woz + z) > h - 0.4f) continue;  // in or at the edge of water
             float slope = t.slopeAt(wox + x, woz + z);
             float sand = t.sandAt(wox + x, woz + z);
-            Biome b = biomeAt((float)(wox + x), (float)(woz + z), slope, sand, h);
-            float snow = smoothstepf(kSnowLine - 40.0f, kSnowLine + 60.0f, h);
+            Region region = (Region)t.regionAt(wox + x, woz + z);
+            Biome b = biomeAt((float)(wox + x), (float)(woz + z), slope, sand, h, region);
 
             float rTree = hash01(gx, gz, 3u);
-            float lone = 0.012f * (1 - sand) * (1 - smoothstepf(0.2f, 0.35f, slope));
-            float treeDensity = b.forest * 0.5f * (1 - snow * 0.7f) + lone;
-            float edge = b.forest * (1 - b.forest) * 4.0f;  // forest edges get undergrowth
-            float bushDensity = (0.025f + 0.12f * edge) * (1 - sand * 0.7f) * (1 - smoothstepf(0.25f, 0.4f, slope));
+            float treeDensity = b.trees;
+            float bushDensity = b.bushes * (1 - sand * 0.7f) * (1 - smoothstepf(0.25f, 0.4f, slope)) *
+                                (1 - b.snow * 0.6f);
 
             PropInstance in{};
             in.rotation = hash01(gx, gz, 4u) * 2 * kPi;
             int type = -1;
+            float bright = 0.85f + 0.3f * hash01(gx, gz, 9u);
+            float v = hash01(gx, gz, 7u);
+            float hueShift = (hash01(gx, gz, 8u) - 0.5f) * 0.25f;
+            float sizeR = hash01(gx, gz, 6u);
             if (rTree < treeDensity) {
-                bool pine = hash01(gx, gz, 5u) < std::max(b.pine, snow);
-                type = pine ? kPropPine : kPropBroadleaf;
-                float s = 0.7f + 0.55f * hash01(gx, gz, 6u);
-                in.scale = s * (0.85f + 0.25f * b.forest);
-                // Leaf colour: small natural variation, plus the odd early-autumn maple.
-                float v = hash01(gx, gz, 7u);
-                float hueShift = (hash01(gx, gz, 8u) - 0.5f) * 0.25f;
-                float tr = 1.0f + hueShift, tg = 1.0f, tb = 1.0f - hueShift * 0.5f;
-                if (!pine && v < 0.03f) { tr = 1.9f; tg = 1.0f; tb = 0.45f; }        // orange
-                else if (!pine && v < 0.04f) { tr = 2.0f; tg = 0.62f; tb = 0.45f; } // red
-                else if (!pine && v < 0.10f) { tr = 1.25f; tg = 1.12f; tb = 0.75f; }   // yellow-green
-                float bright = 0.85f + 0.3f * hash01(gx, gz, 9u);
-                in.tint[0] = (uint8_t)std::clamp(tr * bright * 128.0f, 0.0f, 255.0f);
-                in.tint[1] = (uint8_t)std::clamp(tg * bright * 128.0f, 0.0f, 255.0f);
-                in.tint[2] = (uint8_t)std::clamp(tb * bright * 128.0f, 0.0f, 255.0f);
-                in.extra[0] = pine ? 140 : 200;
+                float kind = hash01(gx, gz, 5u);
+                switch (b.treeKind) {
+                    case kTreesJungle:
+                        if (kind < 0.62f) {
+                            type = kPropJungleTree;
+                            in.scale = 0.75f + 0.6f * sizeR;
+                            setTint(in, (0.9f + hueShift) * bright, 0.95f * bright, (0.8f - hueShift) * bright);
+                            in.extra[0] = 150;
+                        } else {
+                            type = kPropBroadleaf;
+                            in.scale = 0.8f + 0.5f * sizeR;
+                            setTint(in, 0.72f * bright, 0.98f * bright, 0.62f * bright);  // deep green
+                            in.extra[0] = 180;
+                        }
+                        break;
+                    case kTreesSwamp:
+                        if (kind < 0.5f) {
+                            type = kPropDeadTree;
+                            in.scale = 0.7f + 0.6f * sizeR;
+                            setTint(in, bright, bright, bright);
+                            in.extra[0] = 40;
+                        } else {
+                            type = kPropBroadleaf;  // drooping, dark willows
+                            in.scale = 0.65f + 0.4f * sizeR;
+                            setTint(in, 0.95f * bright, 0.95f * bright, 0.6f * bright);
+                            in.extra[0] = 200;
+                        }
+                        break;
+                    case kTreesMushroom:
+                        if (kind < 0.85f) {
+                            type = kPropMushroom;
+                            // Mostly tall, a few true giants.
+                            in.scale = 0.55f + 0.9f * sizeR + (v > 0.92f ? 0.9f : 0.0f);
+                            // Caps from violet through magenta to teal and the odd orange.
+                            if (v < 0.55f) setTint(in, 1.0f * bright, 0.9f * bright, 1.1f * bright);
+                            else if (v < 0.78f) setTint(in, 1.35f * bright, 0.75f * bright, 1.0f * bright);
+                            else if (v < 0.94f) setTint(in, 0.45f * bright, 1.45f * bright, 1.3f * bright);
+                            else setTint(in, 1.7f * bright, 1.0f * bright, 0.55f * bright);
+                            in.extra[0] = 10;
+                        } else {
+                            type = kPropDeadTree;
+                            in.scale = 0.6f + 0.4f * sizeR;
+                            setTint(in, bright, bright, bright);
+                            in.extra[0] = 30;
+                        }
+                        break;
+                    case kTreesDesert:
+                        type = kPropCactus;
+                        in.scale = 0.6f + 0.7f * sizeR;
+                        setTint(in, bright, bright, bright);
+                        in.extra[0] = 0;
+                        break;
+                    default: {
+                        bool pine = kind < std::max(b.pine, b.snow);
+                        type = pine ? kPropPine : kPropBroadleaf;
+                        in.scale = (0.7f + 0.55f * sizeR) * (0.85f + 0.25f * b.forest);
+                        // Leaf colour: small natural variation, plus the odd early-autumn maple.
+                        float tr = 1.0f + hueShift, tg = 1.0f, tb = 1.0f - hueShift * 0.5f;
+                        if (!pine && v < 0.03f) { tr = 1.9f; tg = 1.0f; tb = 0.45f; }        // orange
+                        else if (!pine && v < 0.04f) { tr = 2.0f; tg = 0.62f; tb = 0.45f; } // red
+                        else if (!pine && v < 0.10f) { tr = 1.25f; tg = 1.12f; tb = 0.75f; }   // yellow-green
+                        if (pine && b.snow > 0.3f) { tr = 1.25f; tg = 1.25f; tb = 1.35f; }   // frosted
+                        setTint(in, tr * bright, tg * bright, tb * bright);
+                        in.extra[0] = pine ? 140 : 200;
+                        break;
+                    }
+                }
             } else if (rTree < treeDensity + bushDensity) {
                 type = kPropBush;
-                in.scale = 0.6f + 0.8f * hash01(gx, gz, 6u);
-                float bright = 0.8f + 0.4f * hash01(gx, gz, 9u);
-                in.tint[0] = (uint8_t)(bright * 128 * (0.95f + 0.2f * b.dry));
-                in.tint[1] = (uint8_t)(bright * 128);
-                in.tint[2] = (uint8_t)(bright * 118);
+                in.scale = 0.6f + 0.8f * sizeR;
+                float br = 0.8f + 0.4f * hash01(gx, gz, 9u);
+                float r = 0.95f + 0.2f * b.dry, g = 1.0f, bl = 0.92f;
+                switch (region) {
+                    case kRegionDesert: r = 1.25f; g = 0.82f; bl = 0.5f; in.scale *= 0.7f; br *= 0.8f; break;  // dry scrub
+                    case kRegionArctic: r = 0.95f; g = 1.0f; bl = 0.95f; in.scale *= 0.7f; break;
+                    case kRegionMountains: r = 1.1f; g = 0.95f; bl = 0.7f; in.scale *= 0.7f; break;
+                    case kRegionMushroom: r = 1.25f; g = 0.75f; bl = 1.35f; break;  // fungal clumps
+                    case kRegionJungle: r = 0.68f; g = 0.92f; bl = 0.58f; in.scale *= 1.3f; break;
+                    case kRegionSwamp: r = 0.9f; g = 1.0f; bl = 0.6f; break;
+                    default: break;
+                }
+                setTint(in, r * br, g * br, bl * br);
                 in.extra[0] = 255;
             }
             if (type >= 0) {
@@ -383,14 +599,22 @@ void Vegetation::generate(PropCell& c) const {
                 placed.push_back({in, (uint32_t)(type * kPropSubBlockCount + sz * kPropSubBlocks + sx)});
                 minY = std::min(minY, in.pos[1] - 1.0f);
                 maxY = std::max(maxY, in.pos[1] + heights[type] * in.scale);
-                if (type <= (int)kPropBroadleaf)
-                    c.colliders.insert(c.colliders.end(),
-                                       {x, z, (type == kPropPine ? 0.35f : 0.45f) * in.scale});
+                float trunk = 0;
+                switch (type) {
+                    case kPropPine: trunk = 0.35f; break;
+                    case kPropBroadleaf: trunk = 0.45f; break;
+                    case kPropMushroom: trunk = 0.6f; break;
+                    case kPropJungleTree: trunk = 0.6f; break;
+                    case kPropDeadTree: trunk = 0.4f; break;
+                    case kPropCactus: trunk = 0.4f; break;
+                    default: break;
+                }
+                if (trunk > 0) c.colliders.insert(c.colliders.end(), {x, z, trunk * in.scale});
             }
 
             // Rocks, independent of plants: scattered pebbles to boulders, many on steep ground.
             float rockDensity = 0.004f + 0.07f * smoothstepf(0.12f, 0.32f, slope) + 0.012f * b.dirt +
-                                0.02f * snow;
+                                b.rocks + 0.02f * b.snow;
             if (rocks < rockCap && hash01(gx, gz, 10u) < rockDensity) {
                 PropInstance r{};
                 float big = smoothstepf(0.12f, 0.35f, slope);

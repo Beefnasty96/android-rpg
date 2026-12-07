@@ -114,6 +114,33 @@ Px foliage(float u, float v) {
     return px(grey(std::clamp(g, 0.05f, 1.0f)), 1.0f - d);
 }
 
+Px mud(float u, float v) {
+    float n = fbmTile(u, v, 5, 27u, 5);
+    float wet = smoothstepf(0.52f, 0.66f, fbmTile(u, v, 3, 28u, 4));  // darker wet patches
+    uint32_t id;
+    float d = worleyTile(u, v, 30, 29u, &id);
+    float clod = smoothstepf(0.4f, 0.15f, d) * ((id & 1) ? 1.0f : 0.0f);
+    C3 c = mix(srgb(0.25f, 0.21f, 0.14f), srgb(0.36f, 0.31f, 0.20f), n);
+    c = mix(c, srgb(0.19f, 0.17f, 0.12f), wet * 0.6f);
+    c = mix(c, srgb(0.30f, 0.33f, 0.18f), clod * 0.5f);   // bits of moss and leaf litter
+    return px(c, n * 0.5f + clod * 0.4f - wet * 0.3f + 0.2f);
+}
+
+Px moss(float u, float v) {
+    float n = fbmTile(u, v, 4, 31u, 5);
+    float hue = fbmTile(u, v, 2, 32u, 3);
+    uint32_t id;
+    float d = worleyTile(u, v, 26, 33u, &id);
+    float tuft = smoothstepf(0.5f, 0.1f, d);
+    C3 violet = srgb(0.34f, 0.24f, 0.38f), teal = srgb(0.18f, 0.32f, 0.33f), pale = srgb(0.55f, 0.46f, 0.56f);
+    C3 c = mix(violet, teal, smoothstepf(0.4f, 0.65f, hue));
+    c = mix(mul(c, 0.7f), c, n);
+    c = mix(c, pale, tuft * 0.35f * (0.5f + 0.5f * hash01((int)(id & 0xffff), 5, 34u)));
+    int ix = (int)(u * kTexSize), iy = (int)(v * kTexSize);
+    if (hash01(ix, iy, 35u) > 0.994f) c = srgb(0.75f, 0.85f, 0.70f);  // tiny glowing spores
+    return px(c, tuft * 0.6f + n * 0.4f);
+}
+
 float toSrgb(float lin) { return std::pow(std::clamp(lin, 0.0f, 1.0f), 1.0f / 2.2f); }
 
 }  // namespace
@@ -134,7 +161,7 @@ size_t TextureArrayData::offset(uint32_t layer, uint32_t mip) const {
 
 TextureArrayData generateWorldTextures() {
     using Painter = Px (*)(float, float);
-    const Painter painters[kTexLayerCount] = {grass, forestFloor, dirt, rock, sand, snow, bark, foliage};
+    const Painter painters[kTexLayerCount] = {grass, forestFloor, dirt, rock, sand, snow, bark, foliage, mud, moss};
 
     TextureArrayData out;
     out.size = kTexSize;

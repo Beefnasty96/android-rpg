@@ -18,15 +18,19 @@ import java.io.File;
 /**
  * Runs the native (C++) game full screen with the system bars hidden.
  *
- * The Michigan world data (~350 MB) is too big to ship inside the app, so on first launch
- * this downloads it from the project's GitHub release into the app's own storage. The
- * native side waits for the file to appear, then loads it.
+ * The island world data (a few hundred MB) is too big to ship inside the app, so on first
+ * launch this downloads it from the project's GitHub release into the app's own storage. The
+ * native side waits for the file to appear, then loads it. Files of older worlds (the
+ * Michigan preview) are deleted to free the space.
  */
 public class GameActivity extends NativeActivity {
     // Keep in sync with kWorldFile in android_main.cpp.
-    static final String WORLD_FILE = "michigan-v1.mwp";
+    static final String WORLD_FILE = "island-v1.mwp";
     static final String WORLD_URL =
-            "https://github.com/Beefnasty96/android-rpg/releases/download/world-v1/michigan-v1.mwp";
+            "https://github.com/Beefnasty96/android-rpg/releases/download/island-v1/island-v1.mwp";
+    // World files from earlier builds that are no longer used.
+    static final String[] OLD_WORLD_FILES = {"michigan-v1.mwp", "michigan-v1.mwp.part"};
+    static final String PREF_DOWNLOAD = "downloadId_" + WORLD_FILE;
 
     private final Handler handler = new Handler(Looper.getMainLooper());
     private long downloadId = -1;
@@ -66,11 +70,25 @@ public class GameActivity extends NativeActivity {
     private File worldFile() { return new File(getExternalFilesDir(null), WORLD_FILE); }
     private File partFile() { return new File(getExternalFilesDir(null), WORLD_FILE + ".part"); }
 
+    private void deleteOldWorlds() {
+        for (String name : OLD_WORLD_FILES) {
+            File f = new File(getExternalFilesDir(null), name);
+            if (f.exists()) f.delete();
+        }
+        SharedPreferences prefs = getSharedPreferences("world", MODE_PRIVATE);
+        long old = prefs.getLong("downloadId", -1);  // the Michigan download, if one was running
+        if (old != -1) {
+            getSystemService(DownloadManager.class).remove(old);
+            prefs.edit().remove("downloadId").apply();
+        }
+    }
+
     private void ensureWorld() {
+        deleteOldWorlds();
         if (worldFile().exists()) return;
         DownloadManager dm = getSystemService(DownloadManager.class);
         SharedPreferences prefs = getSharedPreferences("world", MODE_PRIVATE);
-        downloadId = prefs.getLong("downloadId", -1);
+        downloadId = prefs.getLong(PREF_DOWNLOAD, -1);
         int status = downloadId == -1 ? -1 : status(dm, downloadId);
         if (status == DownloadManager.STATUS_SUCCESSFUL) {
             finishDownload();
@@ -81,14 +99,14 @@ public class GameActivity extends NativeActivity {
             if (downloadId != -1) dm.remove(downloadId);
             partFile().delete();
             DownloadManager.Request req = new DownloadManager.Request(Uri.parse(WORLD_URL))
-                    .setTitle("Michigan world data")
-                    .setDescription("Downloading the game world (about 350 MB)")
+                    .setTitle("Island world data")
+                    .setDescription("Downloading the game world (about 430 MB)")
                     .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE)
                     .setAllowedOverMetered(true)
                     .setDestinationInExternalFilesDir(this, null, WORLD_FILE + ".part");
             downloadId = dm.enqueue(req);
-            prefs.edit().putLong("downloadId", downloadId).apply();
-            Toast.makeText(this, "Downloading Michigan (about 350 MB, one time only). "
+            prefs.edit().putLong(PREF_DOWNLOAD, downloadId).apply();
+            Toast.makeText(this, "Downloading the island world (about 430 MB, one time only). "
                     + "Progress is in your notifications.", Toast.LENGTH_LONG).show();
         }
         handler.postDelayed(this::poll, 1000);
@@ -115,7 +133,7 @@ public class GameActivity extends NativeActivity {
                 return;
             }
             if (status == DownloadManager.STATUS_FAILED) {
-                getSharedPreferences("world", MODE_PRIVATE).edit().remove("downloadId").apply();
+                getSharedPreferences("world", MODE_PRIVATE).edit().remove(PREF_DOWNLOAD).apply();
                 Toast.makeText(this, "World download failed. Check your connection and reopen the game.",
                         Toast.LENGTH_LONG).show();
                 return;
@@ -126,7 +144,7 @@ public class GameActivity extends NativeActivity {
                 int pct = (int) (done * 100 / total);
                 if (pct / 25 != lastToastPercent / 25 && pct > 0 && pct < 100) {
                     lastToastPercent = pct;
-                    Toast.makeText(this, "Downloading Michigan: " + pct + "%", Toast.LENGTH_SHORT).show();
+                    Toast.makeText(this, "Downloading the world: " + pct + "%", Toast.LENGTH_SHORT).show();
                 }
             }
         }
@@ -136,8 +154,8 @@ public class GameActivity extends NativeActivity {
     private void finishDownload() {
         File part = partFile();
         if (part.exists() && part.renameTo(worldFile())) {
-            getSharedPreferences("world", MODE_PRIVATE).edit().remove("downloadId").apply();
-            Toast.makeText(this, "Michigan is ready. Loading...", Toast.LENGTH_SHORT).show();
+            getSharedPreferences("world", MODE_PRIVATE).edit().remove(PREF_DOWNLOAD).apply();
+            Toast.makeText(this, "The island is ready. Loading...", Toast.LENGTH_SHORT).show();
         }
     }
 }

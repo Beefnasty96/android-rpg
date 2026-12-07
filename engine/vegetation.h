@@ -15,7 +15,19 @@ namespace rpg {
 
 class Terrain;
 
-enum PropType : uint32_t { kPropPine = 0, kPropBroadleaf, kPropBush, kPropRock, kPropTypeCount };
+enum PropType : uint32_t {
+    kPropPine = 0,
+    kPropBroadleaf,
+    kPropBush,
+    kPropRock,
+    kPropMushroom,    // giant mushroom (mushroom forest)
+    kPropJungleTree,  // tall tree with an umbrella canopy (jungle)
+    kPropDeadTree,    // bare, twisted drowned tree (swamp)
+    kPropCactus,      // column cactus (desert)
+    kPropTypeCount
+};
+// Small props get two detail levels and are drawn per cell, not per sub-block, when far.
+inline bool isSmallProp(uint32_t t) { return t == kPropBush || t == kPropRock || t == kPropCactus; }
 constexpr int kPropLods = 3;             // 0 = close-up detail ... 2 = far away
 constexpr int kPropSubBlocks = 4;        // each cell is split 4 x 4 for finer culling / LOD
 constexpr int kPropSubBlockCount = kPropSubBlocks * kPropSubBlocks;
