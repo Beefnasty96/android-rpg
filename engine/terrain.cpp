@@ -12,6 +12,7 @@ namespace rpg {
 namespace {
 constexpr float kSkirtDepth = 30.0f;
 constexpr int kWaterCell = 2;    // water mesh resolution, in samples
+constexpr float kDeepWater = 8.0f;  // metres: water deeper than this looks the same
 constexpr float kDry = -1e9f;
 constexpr int kLoadRadius = 1;   // tiles kept loaded around the player's tile (3 x 3)
 constexpr int kKeepRadius = 2;   // tiles further than this are dropped
@@ -324,7 +325,7 @@ std::shared_ptr<TerrainTile> Terrain::buildTile(int tx, int tz) {
     std::vector<uint8_t> anyWet((size_t)cells * cells, 0);
     for (int cz = 0; cz < cells; ++cz)
         for (int cx = 0; cx < cells; ++cx) {
-            float lo = 1e9f, hi = -1e9f;
+            float lo = 1e9f, hi = -1e9f, shallowest = 1e9f;
             bool all = true, any = false;
             for (int z = 0; z <= kWaterCell; ++z)
                 for (int x = 0; x <= kWaterCell; ++x) {
@@ -333,17 +334,20 @@ std::shared_ptr<TerrainTile> Terrain::buildTile(int tx, int tz) {
                     any = true;
                     lo = std::min(lo, w);
                     hi = std::max(hi, w);
+                    shallowest = std::min(shallowest, w - H(cx * kWaterCell + x, cz * kWaterCell + z));
                 }
             anyWet[(size_t)cz * cells + cx] = any;
-            if (all && hi - lo < 0.01f) level[(size_t)cz * cells + cx] = hi;
+            // Only deep flat water is merged (its colour no longer changes with depth there).
+            if (all && hi - lo < 0.01f && shallowest >= kDeepWater) level[(size_t)cz * cells + cx] = hi;
         }
     const float cellM = kWaterCell * spacing_;
-    auto quad = [&](float x0, float z0, float x1, float z1, float l00, float l10, float l11, float l01) {
+    auto quad = [&](float x0, float z0, float x1, float z1, float l00, float l10, float l11, float l01,
+                    float d00, float d10, float d11, float d01) {
         uint32_t b = (uint32_t)t.waterVertices.size();
-        t.waterVertices.push_back({{x0, l00, z0}});
-        t.waterVertices.push_back({{x1, l10, z0}});
-        t.waterVertices.push_back({{x1, l11, z1}});
-        t.waterVertices.push_back({{x0, l01, z1}});
+        t.waterVertices.push_back({{x0, l00, z0}, d00});
+        t.waterVertices.push_back({{x1, l10, z0}, d10});
+        t.waterVertices.push_back({{x1, l11, z1}, d11});
+        t.waterVertices.push_back({{x0, l01, z1}, d01});
         uint32_t idx[6] = {b, b + 1, b + 2, b, b + 2, b + 3};
         t.waterIndices.insert(t.waterIndices.end(), idx, idx + 6);
     };
@@ -354,7 +358,8 @@ std::shared_ptr<TerrainTile> Terrain::buildTile(int tx, int tz) {
             if (lvl <= 0) { ++cx; continue; }
             int end = cx + 1;
             while (end < cells && std::fabs(level[(size_t)cz * cells + end] - lvl) < 0.01f) ++end;
-            quad(cx * cellM, cz * cellM, end * cellM, (cz + 1) * cellM, lvl, lvl, lvl, lvl);
+            quad(cx * cellM, cz * cellM, end * cellM, (cz + 1) * cellM, lvl, lvl, lvl, lvl,
+                 kDeepWater, kDeepWater, kDeepWater, kDeepWater);
             cx = end;
         }
     }
@@ -379,7 +384,10 @@ std::shared_ptr<TerrainTile> Terrain::buildTile(int tx, int tz) {
                 // water meets the shore inside the quad instead of floating over low land.
                 if (w[k] <= 0) w[k] = std::min(fill, H(cxs[k], czs[k]) - 0.1f);
             }
-            quad(x * spacing_, z * spacing_, (x + 1) * spacing_, (z + 1) * spacing_, w[0], w[1], w[2], w[3]);
+            float d[4];
+            for (int k = 0; k < 4; ++k) d[k] = w[k] - H(cxs[k], czs[k]);  // water depth at each corner
+            quad(x * spacing_, z * spacing_, (x + 1) * spacing_, (z + 1) * spacing_, w[0], w[1], w[2], w[3],
+                 d[0], d[1], d[2], d[3]);
         }
     return tp;
 }

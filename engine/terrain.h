@@ -49,6 +49,7 @@ struct TerrainChunk {
 
 struct WaterVertex {
     float pos[3];  // tile-local, like TerrainVertex
+    float depth;   // metres of water below the surface here (negative just past the shore)
 };
 
 struct TerrainTile {

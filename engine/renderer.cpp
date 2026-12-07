@@ -344,7 +344,8 @@ void Renderer::createPipelines() {
     std::vector<VkVertexInputBindingDescription> wb = {
         {0, sizeof(WaterVertex), VK_VERTEX_INPUT_RATE_VERTEX}};
     std::vector<VkVertexInputAttributeDescription> wa = {
-        {0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0}};
+        {0, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(WaterVertex, pos)},
+        {1, 0, VK_FORMAT_R32_SFLOAT, offsetof(WaterVertex, depth)}};
     waterPipeline_ = makePipeline(spv_water_vert, sizeof(spv_water_vert), spv_water_frag,
                                   sizeof(spv_water_frag), sceneLayout_, wb, wa, true, false, true);
 

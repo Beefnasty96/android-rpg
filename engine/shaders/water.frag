@@ -4,6 +4,7 @@
 #include "common.glsl"
 layout(location = 0) in vec3 vWorld;
 layout(location = 1) in vec2 vTex;
+layout(location = 2) in float vDepth;
 layout(location = 0) out vec4 outColor;
 
 void main() {
@@ -26,13 +27,18 @@ void main() {
     vec3 v = toCam / dist;
     float fresnel = pow(1.0 - max(dot(v, n), 0.0), 4.0);
 
-    vec3 deep = srgbToLinear(vec3(0.07, 0.20, 0.27));
+    // Depth: clear and greenish over the shallows, dark and opaque over deep water.
+    float deepness = smoothstep(0.0, 8.0, vDepth);
+    vec3 shallowCol = srgbToLinear(vec3(0.16, 0.34, 0.33));
+    vec3 deepCol = srgbToLinear(vec3(0.02, 0.09, 0.14));
+    vec3 deep = mix(shallowCol, deepCol, sqrt(deepness));
     vec3 skyRefl = mix(pc.fogColorEnd.rgb, srgbToLinear(vec3(0.35, 0.52, 0.75)), 0.5);
-    vec3 c = mix(deep, skyRefl, 0.25 + 0.65 * fresnel);
+    vec3 c = mix(deep, skyRefl, 0.12 + 0.6 * fresnel);
     vec3 h = normalize(normalize(pc.sunFogStart.xyz) + v);
     c += vec3(1.0, 0.9, 0.75) * pow(max(dot(n, h), 0.0), 180.0) * 1.5;
 
     float f = fogFactor(dist, pc.sunFogStart.w, pc.fogColorEnd.w);
-    float alpha = mix(0.72, 0.96, fresnel);
+    float alpha = mix(mix(0.45, 0.97, deepness), 1.0, fresnel);
+    alpha *= smoothstep(-0.3, 0.4, vDepth);  // fades out right at the shore
     outColor = vec4(mix(c, pc.fogColorEnd.rgb, f), mix(alpha, 1.0, f));
 }
