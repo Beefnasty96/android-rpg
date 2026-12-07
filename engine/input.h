@@ -13,6 +13,8 @@ struct InputState {
     bool jump = false;    // edge-triggered: true for one frame
     bool sprint = false;  // held
     bool travel = false;  // held: very fast "debug travel" speed for exploring
+    bool flyToggle = false;  // edge-triggered: switch flying on / off
+    bool ascend = false, descend = false;  // held: straight up / down while flying
 };
 
 }  // namespace rpg

@@ -38,6 +38,7 @@ bool Terrain::open(const std::string& path) {
     spawnYaw_ = pack_.spawnYaw();
     if (std::fabs(tileSize_ - kTexturePeriod) > 1e-3)
         LOGE("Tile size %.1f m differs from the texture period; textures will seam", tileSize_);
+    if (!pack_.loadOverview(overview_)) LOGI("World pack has no overview: no far terrain");
     worker_ = std::thread([this] { workerLoop(); });
     return true;
 }

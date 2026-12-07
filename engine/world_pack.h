@@ -11,6 +11,15 @@
 
 namespace rpg {
 
+// Whole-island overview at low resolution (for the far distance seen when flying).
+struct WorldOverview {
+    int width = 0, height = 0;
+    float spacing = 0;            // metres between samples
+    std::vector<float> height_;   // width * height samples, row-major (z rows)
+    std::vector<float> water;     // water surface, 0 = dry
+    std::vector<uint8_t> region;
+};
+
 struct WorldTileData {
     std::vector<float> height;  // (quads+1)^2 samples, metres above sea level
     std::vector<float> water;   // water surface height, 0 = dry
@@ -36,6 +45,8 @@ public:
 
     // Thread-safe. Returns false for missing tiles or read / decompression errors.
     bool loadTile(int tx, int tz, WorldTileData& out);
+    // False if the pack has no overview (older packs).
+    bool loadOverview(WorldOverview& out);
 
 private:
     struct Entry { uint64_t offset; uint32_t size; uint32_t flags; };
@@ -46,6 +57,7 @@ private:
     float spacing_ = 30, base_ = 0, quant_ = 0.05f;
     float spawnX_ = 0, spawnZ_ = 0, spawnYaw_ = 0;
     int version_ = 1;
+    uint32_t overviewOffset_ = 0;
 };
 
 }  // namespace rpg

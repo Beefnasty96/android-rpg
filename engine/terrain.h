@@ -95,6 +95,8 @@ public:
     float spawnYaw() const { return spawnYaw_; }
 
     const std::unordered_map<int, std::shared_ptr<TerrainTile>>& tiles() const { return tiles_; }
+    // Low-resolution whole-island heights for the far distance (empty for older packs).
+    const WorldOverview& overview() const { return overview_; }
 
 private:
     int key(int tx, int tz) const { return tz * tilesX_ + tx; }
@@ -104,6 +106,7 @@ private:
     void workerLoop();
 
     WorldPack pack_;
+    WorldOverview overview_;
     float spacing_ = 30;
     double tileSize_ = 7680;
     int tileQuads_ = 256, tilesX_ = 0, tilesZ_ = 0;

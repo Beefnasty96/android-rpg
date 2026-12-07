@@ -17,6 +17,8 @@ struct Player {
     float vy = 0;       // vertical velocity
     bool onGround = true;
     bool swimming = false;
+    bool flying = false;
+    float altitude = 0;  // height above the ground or water (updated every frame)
 };
 
 class Game {
@@ -35,6 +37,7 @@ public:
 
 private:
     DVec3 findSpawn(const DVec3& near);
+    void flyUpdate(float dt, const InputState& in, float mx, float my, const Vec3& fwd, const Vec3& right);
 
     Terrain terrain_;
     Vegetation vegetation_;

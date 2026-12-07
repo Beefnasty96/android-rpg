@@ -56,6 +56,7 @@ bool WorldPack::open(const std::string& path) {
     spawnX_ = h.spawnX;
     spawnZ_ = h.spawnZ;
     spawnYaw_ = h.spawnYaw;
+    overviewOffset_ = h.version >= 2 ? h.reserved : 0;
     index_.resize((size_t)tilesX_ * tilesZ_);
     if (std::fread(index_.data(), sizeof(Entry), index_.size(), file_) != index_.size()) {
         LOGE("World pack index truncated");
@@ -106,6 +107,43 @@ bool WorldPack::loadTile(int tx, int tz, WorldTileData& out) {
             }
         }
     }
+    return true;
+}
+
+bool WorldPack::loadOverview(WorldOverview& out) {
+    if (!file_ || !overviewOffset_) return false;
+    std::vector<uint8_t> comp;
+    uint32_t step = 0, w = 0, h = 0, zsize = 0;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        char magic[4];
+        uint32_t v[4];
+        if (std::fseek(file_, (long)overviewOffset_, SEEK_SET) != 0 || std::fread(magic, 4, 1, file_) != 1 ||
+            std::memcmp(magic, "OVR1", 4) != 0 || std::fread(v, 4, 4, file_) != 4)
+            return false;
+        step = v[0]; w = v[1]; h = v[2]; zsize = v[3];
+        if (!w || !h || w > 8192 || h > 8192) return false;
+        comp.resize(zsize);
+        if (std::fread(comp.data(), 1, zsize, file_) != zsize) return false;
+    }
+    const size_t n = (size_t)w * h;
+    std::vector<uint16_t> raw(n * 3);
+    uLongf rawSize = (uLongf)(raw.size() * 2);
+    if (uncompress((Bytef*)raw.data(), &rawSize, comp.data(), (uLong)comp.size()) != Z_OK ||
+        rawSize != raw.size() * 2)
+        return false;
+    out.width = (int)w;
+    out.height = (int)h;
+    out.spacing = spacing_ * (float)step;
+    out.height_.resize(n);
+    out.water.resize(n);
+    out.region.resize(n);
+    for (size_t i = 0; i < n; ++i) {
+        out.height_[i] = base_ + raw[i] * quant_;
+        out.water[i] = raw[n + i] ? base_ + raw[n + i] * quant_ : 0.0f;
+        out.region[i] = (uint8_t)std::min<int>(raw[2 * n + i], kRegionCount - 1);
+    }
+    LOGI("World overview: %ux%u at %.0f m", w, h, out.spacing);
     return true;
 }
 

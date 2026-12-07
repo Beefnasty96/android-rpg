@@ -723,19 +723,43 @@ def main():
                 offset += len(blob)
             else:
                 index.append(struct.pack("<QII", 0, 0, 0))
-    header = b"MWP1" + struct.pack("<IIfIIddfffffI", 2, TILE_Q, SPACING, TILES, TILES, 0.0, 0.0,
-                                   BASE, QUANT, SPAWN[0], SPAWN[1], SPAWN_YAW, 0)
-    assert len(header) == 64
     with open(a.out, "wb") as f:
-        f.write(header)
+        f.write(make_header(0))
         f.write(b"".join(index))
         for b in body:
             f.write(b)
-    log(f"wrote {a.out}: {offset / 1e6:.0f} MB, {len(blobs)} tiles")
+        append_overview(f, prev_h, prev_w, prev_b)
+    log(f"wrote {a.out}: {os.path.getsize(a.out) / 1e6:.0f} MB, {len(blobs)} tiles")
     preview(os.path.splitext(a.out)[0] + "_preview.png", prev_h, prev_w, prev_b)
     import shutil
     for name in ("labeled.png", "terrain.png"):
         shutil.copy(os.path.join(a.work, name), os.path.splitext(a.out)[0] + "_map_" + name)
+
+
+def make_header(overview_offset):
+    header = b"MWP1" + struct.pack("<IIfIIddfffffI", 2, TILE_Q, SPACING, TILES, TILES, 0.0, 0.0,
+                                   BASE, QUANT, SPAWN[0], SPAWN[1], SPAWN_YAW, overview_offset)
+    assert len(header) == 64
+    return header
+
+
+def append_overview(f, h, w, b):
+    """Whole-island overview (every 16th sample, 480 m) for drawing the far distance when
+    flying. Stored at the end of the pack; the header's last field points at it.
+      char[4] "OVR1"; u32 step (samples); u32 width; u32 height; u32 compressed size;
+      zlib( u16 height[h][w] + u16 water[h][w] (0 = dry) + u16 region[h][w] ), same quantisation."""
+    off = f.tell()
+    assert off < 2 ** 32
+    hq = np.clip(np.round((h - BASE) / QUANT), 0, QMAX).astype("<u2")
+    wq = np.where(w > 0, np.clip(np.round((w - BASE) / QUANT), 1, QMAX), 0).astype("<u2")
+    raw = hq.tobytes() + wq.tobytes() + b.astype("<u2").tobytes()
+    z = zlib.compress(raw, 9)
+    f.write(b"OVR1" + struct.pack("<IIII", 16, h.shape[1], h.shape[0], len(z)))
+    f.write(z)
+    f.seek(0)
+    f.write(make_header(off))
+    f.seek(0, 2)
+    log(f"overview {h.shape[1]}x{h.shape[0]}: {len(z) / 1e6:.1f} MB")
 
 
 def preview(path, h, w, b):

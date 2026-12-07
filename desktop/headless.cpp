@@ -150,7 +150,7 @@ int main(int argc, char** argv) {
     DVec3 creekPlains = byWater(0.47, 0.47, yCreek);
     DVec3 pondJungle = byWater(0.50, 0.86, yPondJ);
 
-    struct Shot { const char* name; DVec3 at; float yaw; float walk; float lift; float pitch; };
+    struct Shot { const char* name; DVec3 at; float yaw; float walk; float lift; float pitch; float flyAlt = 0; };
     const Shot shots[] = {
         {"spawn", spawn, sy, 0.0f, 0.0f, -0.05f},
         {"inland", spawn, sy + 3.1f, 0.0f, 0.0f, -0.05f},
@@ -176,6 +176,9 @@ int main(int argc, char** argv) {
         {"water_plains", creekPlains, yCreek, 0.0f, 2.0f, -0.06f},
         {"water_plains_aerial", creekPlains, yCreek, 0.0f, 300.0f, -0.45f},
         {"water_jungle", pondJungle, yPondJ, 0.0f, 0.0f, -0.04f},
+        {"fly_low", spawn, sy + 2.5f, 0.0f, 0.0f, -0.12f, 400.0f},
+        {"fly_high", spawn, sy + 2.5f, 0.0f, 0.0f, -0.25f, 3000.0f},
+        {"fly_very_high", DVec3{0.45 * 840000, 0, 0.62 * 840000}, 0.0f, 0.0f, 0.0f, -0.55f, 12000.0f},
     };
     InputState idle;
     for (const Shot& s : shots) {
@@ -184,6 +187,8 @@ int main(int argc, char** argv) {
         p.yaw = s.yaw;
         p.pitch = s.pitch;
         stream(p.pos.x, p.pos.z);
+        p.flying = s.flyAlt > 0;
+        if (p.flying) p.pos.y = T.heightAt(p.pos.x, p.pos.z) + s.flyAlt;
         for (int i = 0; i < 4; ++i) game.update(0.05f, idle);  // settle on the ground
         if (s.walk > 0) {
             InputState walk;

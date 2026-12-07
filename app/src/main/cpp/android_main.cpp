@@ -79,6 +79,9 @@ struct App {
     float padMoveX = 0, padMoveY = 0, padLookX = 0, padLookY = 0;
     bool padSprint = false, padTravel = false, padTriggerTravel = false, padTriggerSprint = false;
     bool jumpQueued = false;
+    bool flyToggleQueued = false;
+    bool padAscend = false, padDescend = false;
+    double lastTapTime = -10;
     TouchPointer touches[4];
     float stickX = 0, stickY = 0;
 };
@@ -290,6 +293,9 @@ void drawFrame(App& a) {
     in.jump = a.jumpQueued;
     in.sprint = a.padSprint || a.padTriggerSprint || std::hypot(a.stickX, a.stickY) > 0.95f;
     in.travel = a.padTravel || a.padTriggerTravel;
+    in.flyToggle = a.flyToggleQueued;
+    in.ascend = a.padAscend;
+    in.descend = a.padDescend;
     tryLoadWorld(a);
     if (a.gameReady) {
         a.game.update(dt, in);
@@ -297,6 +303,7 @@ void drawFrame(App& a) {
         a.game.player().yaw += 0.08f * std::min(dt, 0.1f);  // slowly pan the sky while waiting
     }
     a.jumpQueued = false;
+    a.flyToggleQueued = false;
     a.input.lookDeltaYaw = 0;
     a.input.lookDeltaPitch = 0;
 
@@ -346,6 +353,15 @@ int32_t handleKey(App& a, AInputEvent* e) {
         case AKEYCODE_BUTTON_A:
         case AKEYCODE_SPACE:
             if (down && AKeyEvent_getRepeatCount(e) == 0) a.jumpQueued = true;
+            a.padAscend = down;  // while flying: hold to go straight up
+            return 1;
+        case AKEYCODE_BUTTON_B:
+        case AKEYCODE_C:
+            a.padDescend = down;  // while flying: hold to go straight down
+            return 1;
+        case AKEYCODE_BUTTON_Y:
+        case AKEYCODE_F:
+            if (down && AKeyEvent_getRepeatCount(e) == 0) a.flyToggleQueued = true;
             return 1;
         case AKEYCODE_BUTTON_L1:
         case AKEYCODE_BUTTON_THUMBL:
@@ -432,7 +448,15 @@ int32_t handleTouch(App& a, AInputEvent* e) {
             if (t->isStick) {
                 a.stickX = a.stickY = 0;
             } else if (!t->moved && nowSeconds() - t->startTime < 0.25) {
-                a.jumpQueued = true;  // quick tap on the right side = jump
+                // Quick tap on the right side = jump; a double tap switches flying on / off.
+                double now = nowSeconds();
+                if (now - a.lastTapTime < 0.4) {
+                    a.flyToggleQueued = true;
+                    a.lastTapTime = -10;
+                } else {
+                    a.jumpQueued = true;
+                    a.lastTapTime = now;
+                }
             }
             t->id = -1;
         };
@@ -478,6 +502,7 @@ void onCmd(android_app* app, int32_t cmd) {
             a.focused = false;
             a.padMoveX = a.padMoveY = a.padLookX = a.padLookY = 0;
             a.stickX = a.stickY = 0;
+            a.padAscend = a.padDescend = false;
             for (auto& t : a.touches) t.id = -1;
             break;
         default:
