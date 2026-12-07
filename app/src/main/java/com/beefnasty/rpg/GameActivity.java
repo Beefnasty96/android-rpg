@@ -25,11 +25,11 @@ import java.io.File;
  */
 public class GameActivity extends NativeActivity {
     // Keep in sync with kWorldFile in android_main.cpp.
-    static final String WORLD_FILE = "island-v1.mwp";
+    static final String WORLD_FILE = "island-v2.mwp";
     static final String WORLD_URL =
-            "https://github.com/Beefnasty96/android-rpg/releases/download/island-v1/island-v1.mwp";
+            "https://github.com/Beefnasty96/android-rpg/releases/download/island-v2/island-v2.mwp";
     // World files from earlier builds that are no longer used.
-    static final String[] OLD_WORLD_FILES = {"michigan-v1.mwp", "michigan-v1.mwp.part"};
+    static final String[] OLD_WORLD_FILES = {"michigan-v1.mwp", "michigan-v1.mwp.part", "island-v1.mwp", "island-v1.mwp.part"};
     static final String PREF_DOWNLOAD = "downloadId_" + WORLD_FILE;
 
     private final Handler handler = new Handler(Looper.getMainLooper());
@@ -80,6 +80,11 @@ public class GameActivity extends NativeActivity {
         if (old != -1) {
             getSystemService(DownloadManager.class).remove(old);
             prefs.edit().remove("downloadId").apply();
+        }
+        long oldIsland = prefs.getLong("downloadId_island-v1.mwp", -1);  // the first island build
+        if (oldIsland != -1) {
+            getSystemService(DownloadManager.class).remove(oldIsland);
+            prefs.edit().remove("downloadId_island-v1.mwp").apply();
         }
     }
 

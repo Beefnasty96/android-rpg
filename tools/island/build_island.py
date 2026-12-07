@@ -434,7 +434,8 @@ def build_rivers(land, lake, recv, acc, filled, n, lakelab, lakelevels, bio, fla
     verts, levels, widths, segs = [], [], [], []
     base = 0
     kept = 0
-    for i, (p, a, _, start, dead) in enumerate(out):
+    path_levels = {}
+    for i, (p, a, junction, start, dead) in enumerate(out):
         if drop[i]:
             continue
         p, a = p[trim[i]:], a[trim[i]:]
@@ -455,9 +456,19 @@ def build_rivers(land, lake, recv, acc, filled, n, lakelab, lakelevels, bio, fla
         lk = G["lakelab"][r_, c_]
         cz_, cx_ = coarse_coords(p[:, 0], p[:, 1])
         wl = np.clip(bilinear(G["lakeblur"], cz_, cx_) * 4, 0, 1)   # 1 at the lake, fading over ~2 km
-        raised = np.where(lk > 0, np.maximum(lvl, G["lakelevel"][lk]), lvl)
-        lvl = lvl + wl * (raised - lvl)
+        target_l = np.where(lk > 0, G["lakelevel"][lk], lvl)
+        lvl = lvl + wl * (target_l - lvl)
+        # A tributary's surface eases into the river it joins over its last ~600 m, so
+        # there is no sudden step in the water where they meet.
+        tg = target[i]
+        if junction and tg is not None and tg[0] in path_levels:
+            tl = path_levels[tg[0]]
+            main_l = tl[int(np.clip(tg[1] - trim[tg[0]], 0, len(tl) - 1))]
+            n = min(7, len(lvl) - 1)
+            ramp = np.clip((np.arange(len(lvl)) - (len(lvl) - 1 - n)) / max(n, 1), 0, 1)
+            lvl = lvl + ramp * (main_l - lvl[-1])
         lvl = np.maximum(lvl, SEA)
+        path_levels[i] = lvl
         w = 17 + 90 * t           # half width, m (30 m samples: narrower creeks would break up)
         if dead:
             # Runs out into the desert sands: narrow away to nothing over the last ~2 km.
@@ -646,6 +657,11 @@ def build_tile(tx, tz):
         bed = lvl - depth * (1 - np.clip(d / np.maximum(wid, 1), 0, 1) ** 2)
         bank = lvl + 0.35 + np.maximum(d - wid, 0) * 0.22
         carved = np.where(d < wid, np.minimum(h, bed), np.minimum(h, bank))
+        # Where the river runs along a slope, the ground beside it can be lower than the
+        # water: build a low bank there (sloping away outward) so the water stays in its bed.
+        inland = (lvl > SEA + 1.0) & (bilinear(G["lakecore"], cz, cx) < 0.02) & (wid > 0)
+        levee = lvl + 0.4 - np.maximum(d - wid - 15, 0) * 0.2
+        carved = np.where(inland & (d >= wid) & (d < wid + 60), np.maximum(carved, levee), carved)
         h = np.where(near, carved, h)
         inriver = d < wid + 12
         water = np.where(inriver, np.maximum(water, lvl), water)

@@ -1,5 +1,5 @@
 // Renders the world from a few camera positions into PPM images, no window needed.
-// Usage: rpg_screenshot island-v1.mwp out_prefix [width height]
+// Usage: rpg_screenshot island-v2.mwp out_prefix [width height]
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -20,7 +20,7 @@ using namespace rpg;
 
 int main(int argc, char** argv) {
     if (argc < 3) {
-        std::fprintf(stderr, "usage: %s island-v1.mwp out_prefix [w h]\n", argv[0]);
+        std::fprintf(stderr, "usage: %s island-v2.mwp out_prefix [w h]\n", argv[0]);
         return 1;
     }
     uint32_t W = argc > 4 ? (uint32_t)std::atoi(argv[3]) : 1280;
@@ -144,6 +144,33 @@ int main(int argc, char** argv) {
         yaw = std::atan2(sx, -sz);
         return at;
     };
+    // A dry spot beside a river that runs downhill (water levels differ around it).
+    auto byRiver = [&](double fx, double fz, float& yaw) {
+        DVec3 at = find(DVec3{fx * 840000.0, 0, fz * 840000.0}, [&](double x, double z, float) {
+            float lo = 1e9f, hi = -1e9f;
+            int wet = 0;
+            for (int k = 0; k < 16; ++k) {
+                float a = k * kPi / 8;
+                double px = x + 90 * std::sin(a), pz = z - 90 * std::cos(a);
+                if (!inlandWater(px, pz)) continue;
+                float w = T.waterAt(px, pz);
+                lo = std::min(lo, w); hi = std::max(hi, w);
+                ++wet;
+            }
+            return (wet >= 2 && wet <= 6 && hi - lo > 0.5f ? 5.0f + std::min(hi - lo, 5.0f) : 0.0f) - T.slopeAt(x, z);
+        });
+        float sx = 0, sz = 0;
+        for (int k = 0; k < 16; ++k) {
+            float a = k * kPi / 8;
+            if (inlandWater(at.x + 90 * std::sin(a), at.z - 90 * std::cos(a))) { sx += std::sin(a); sz -= std::cos(a); }
+        }
+        yaw = std::atan2(sx, -sz);
+        return at;
+    };
+    float yRiverF, yRiverJ, yRiverM;
+    DVec3 riverForest = byRiver(383370.0 / 840000, 265770.0 / 840000, yRiverF);
+    DVec3 riverJungle = byRiver(396570.0 / 840000, 692640.0 / 840000, yRiverJ);
+    DVec3 riverMount = byRiver(329010.0 / 840000, 389550.0 / 840000, yRiverM);
     float yPondF, yPondA, yCreek, yPondJ;
     DVec3 pondForest = byWater(0.50, 0.33, yPondF);
     DVec3 pondArctic = byWater(0.55, 0.18, yPondA);
@@ -176,6 +203,11 @@ int main(int argc, char** argv) {
         {"water_plains", creekPlains, yCreek, 0.0f, 2.0f, -0.06f},
         {"water_plains_aerial", creekPlains, yCreek, 0.0f, 300.0f, -0.45f},
         {"water_jungle", pondJungle, yPondJ, 0.0f, 0.0f, -0.04f},
+        {"river_forest", riverForest, yRiverF, 0.0f, 1.0f, -0.10f},
+        {"river_forest_aerial", riverForest, yRiverF, 0.0f, 120.0f, -0.55f},
+        {"river_jungle", riverJungle, yRiverJ, 0.0f, 1.0f, -0.10f},
+        {"river_mountains", riverMount, yRiverM, 0.0f, 3.0f, -0.12f},
+        {"river_mountains_aerial", riverMount, yRiverM, 0.0f, 150.0f, -0.55f},
         {"fly_low", spawn, sy + 2.5f, 0.0f, 0.0f, -0.12f, 400.0f},
         {"fly_high", spawn, sy + 2.5f, 0.0f, 0.0f, -0.25f, 3000.0f},
         {"fly_very_high", DVec3{0.45 * 840000, 0, 0.62 * 840000}, 0.0f, 0.0f, 0.0f, -0.55f, 12000.0f},
