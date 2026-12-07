@@ -47,9 +47,9 @@ installs from your browser if Android asks. New builds install over the old one.
 - Shaders: edit `engine/shaders/*`, then run `tools/compile_shaders.sh` (needs glslangValidator).
 - World design: `tools/island/layout.py` sets the continent's shape, mountain ranges and regions;
   `python3 tools/island/continent_map.py tools/island/layout.py OUT_DIR` draws the flat map.
-- World data: `python3 tools/island/build_island.py island-v1.mwp` builds the full 30 m pack
+- World data: `python3 tools/island/build_island.py island-v2.mwp` builds the full 30 m pack
   (about 25 minutes on 4 cores; `--tiles x0,z0,x1,z1` builds a few tiles for testing). The
-  "Build world data" workflow does this on GitHub and publishes the `island-v1` release, which the
+  "Build world data" workflow does this on GitHub and publishes the `island-v2` release, which the
   app downloads on first launch.
 - Screenshots without a GPU: build `desktop/` with CMake and run
-  `rpg_screenshot <island-v1.mwp> <out_prefix>` with a Vulkan driver such as lavapipe.
+  `rpg_screenshot <island-v2.mwp> <out_prefix>` with a Vulkan driver such as lavapipe.

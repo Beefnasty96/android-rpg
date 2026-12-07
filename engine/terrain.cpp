@@ -315,34 +315,38 @@ std::shared_ptr<TerrainTile> Terrain::buildTile(int tx, int tz) {
             t.chunks.push_back(c);
         }
 
-    // Water: coarse cells at the highest water level they touch, spread two cells past the
-    // shore (land above the water hides it), merged into runs along each row.
+    // Water. Lakes, ponds and the sea are flat: where a whole 60 m cell is water at one
+    // level it becomes part of a merged flat run. Everything else (rivers running downhill, shore edges) is
+    // drawn per 30 m quad with each corner at its own level, so streams slope smoothly and
+    // never spill over their banks.
     const int cells = tileQuads_ / kWaterCell;
-    std::vector<float> level((size_t)cells * cells, 0);
+    std::vector<float> level((size_t)cells * cells, 0);   // > 0: flat cell at this level
+    std::vector<uint8_t> anyWet((size_t)cells * cells, 0);
     for (int cz = 0; cz < cells; ++cz)
         for (int cx = 0; cx < cells; ++cx) {
-            float lvl = 0;
+            float lo = 1e9f, hi = -1e9f;
+            bool all = true, any = false;
             for (int z = 0; z <= kWaterCell; ++z)
-                for (int x = 0; x <= kWaterCell; ++x)
-                    lvl = std::max(lvl, W(cx * kWaterCell + x, cz * kWaterCell + z));
-            level[(size_t)cz * cells + cx] = lvl;
+                for (int x = 0; x <= kWaterCell; ++x) {
+                    float w = W(cx * kWaterCell + x, cz * kWaterCell + z);
+                    if (w <= 0) { all = false; continue; }
+                    any = true;
+                    lo = std::min(lo, w);
+                    hi = std::max(hi, w);
+                }
+            anyWet[(size_t)cz * cells + cx] = any;
+            if (all && hi - lo < 0.01f) level[(size_t)cz * cells + cx] = hi;
         }
-    for (int pass = 0; pass < 2; ++pass) {
-        std::vector<float> grown = level;
-        for (int cz = 0; cz < cells; ++cz)
-            for (int cx = 0; cx < cells; ++cx) {
-                float& g = grown[(size_t)cz * cells + cx];
-                if (g > 0) continue;
-                for (int dz = -1; dz <= 1; ++dz)
-                    for (int dx = -1; dx <= 1; ++dx) {
-                        int nx = cx + dx, nz = cz + dz;
-                        if (nx < 0 || nz < 0 || nx >= cells || nz >= cells) continue;
-                        g = std::max(g, level[(size_t)nz * cells + nx]);
-                    }
-            }
-        level.swap(grown);
-    }
     const float cellM = kWaterCell * spacing_;
+    auto quad = [&](float x0, float z0, float x1, float z1, float l00, float l10, float l11, float l01) {
+        uint32_t b = (uint32_t)t.waterVertices.size();
+        t.waterVertices.push_back({{x0, l00, z0}});
+        t.waterVertices.push_back({{x1, l10, z0}});
+        t.waterVertices.push_back({{x1, l11, z1}});
+        t.waterVertices.push_back({{x0, l01, z1}});
+        uint32_t idx[6] = {b, b + 1, b + 2, b, b + 2, b + 3};
+        t.waterIndices.insert(t.waterIndices.end(), idx, idx + 6);
+    };
     for (int cz = 0; cz < cells; ++cz) {
         int cx = 0;
         while (cx < cells) {
@@ -350,17 +354,33 @@ std::shared_ptr<TerrainTile> Terrain::buildTile(int tx, int tz) {
             if (lvl <= 0) { ++cx; continue; }
             int end = cx + 1;
             while (end < cells && std::fabs(level[(size_t)cz * cells + end] - lvl) < 0.01f) ++end;
-            float x0 = cx * cellM, x1 = end * cellM, z0 = cz * cellM, z1 = (cz + 1) * cellM;
-            uint32_t b = (uint32_t)t.waterVertices.size();
-            t.waterVertices.push_back({{x0, lvl, z0}});
-            t.waterVertices.push_back({{x1, lvl, z0}});
-            t.waterVertices.push_back({{x1, lvl, z1}});
-            t.waterVertices.push_back({{x0, lvl, z1}});
-            uint32_t idx[6] = {b, b + 1, b + 2, b, b + 2, b + 3};
-            t.waterIndices.insert(t.waterIndices.end(), idx, idx + 6);
+            quad(cx * cellM, cz * cellM, end * cellM, (cz + 1) * cellM, lvl, lvl, lvl, lvl);
             cx = end;
         }
     }
+    // Sloped quads for the rest: dry corners take the highest wet corner's level, so the
+    // surface reaches the bank and the bank (higher than the water) hides its edge.
+    for (int z = 0; z < tileQuads_; ++z)
+        for (int x = 0; x < tileQuads_; ++x) {
+            if (level[(size_t)(z / kWaterCell) * cells + x / kWaterCell] > 0) continue;
+            float w[4] = {W(x, z), W(x + 1, z), W(x + 1, z + 1), W(x, z + 1)};
+            float top = std::max({w[0], w[1], w[2], w[3]});
+            if (top <= 0) continue;
+            float low = 1e9f;
+            for (float v : w)
+                if (v > 0) low = std::min(low, v);
+            // A big jump between neighbours is a step, not a slope: keep that quad flat at the
+            // lower level rather than drawing a steep sheet of water.
+            float fill = top - low > 2.0f ? low : top;
+            const int cxs[4] = {x, x + 1, x + 1, x}, czs[4] = {z, z, z + 1, z + 1};
+            for (int k = 0; k < 4; ++k) {
+                if (w[k] > fill) w[k] = fill;
+                // A dry corner: the surface reaches it, but never above that ground, so the
+                // water meets the shore inside the quad instead of floating over low land.
+                if (w[k] <= 0) w[k] = std::min(fill, H(cxs[k], czs[k]) - 0.1f);
+            }
+            quad(x * spacing_, z * spacing_, (x + 1) * spacing_, (z + 1) * spacing_, w[0], w[1], w[2], w[3]);
+        }
     return tp;
 }
 

@@ -1,8 +1,8 @@
 name: Build world data
 
 # Builds the island continent world pack (tools/island) and publishes it as the
-# "island-v1" release, which the app downloads on first launch. Then removes the old
-# Michigan world release, which nothing uses any more.
+# "island-v2" release, which the app downloads on first launch. Then removes older world
+# releases, which nothing uses any more.
 on:
   push:
     branches: [main]
@@ -31,26 +31,29 @@ jobs:
       - name: Build the world pack
         run: |
           mkdir -p out
-          python3 tools/island/build_island.py out/island-v1.mwp --work /tmp/work
+          python3 tools/island/build_island.py out/island-v2.mwp --work /tmp/work
           ls -la out
 
       - name: Publish
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: island-v1
-          name: World data v1 (island continent)
+          tag_name: island-v2
+          name: World data v2 (island continent)
           body: |
             The island continent: about 250,000 km2 of land at 30 m detail, with arctic, forest,
             plains, swamp, mushroom forest, desert, jungle and mountain regions, lakes and rivers.
             Built by tools/island/build_island.py. The game downloads this automatically on first launch.
           files: |
-            out/island-v1.mwp
-            out/island-v1_preview.png
-            out/island-v1_map_labeled.png
+            out/island-v2.mwp
+            out/island-v2_preview.png
+            out/island-v2_map_labeled.png
           prerelease: true
           make_latest: false
 
-      - name: Remove the old Michigan world release
+      - name: Remove older world releases
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release delete world-v1 --cleanup-tag --yes --repo "$GITHUB_REPOSITORY" || echo "already gone"
+        run: |
+          for tag in world-v1 island-v1; do
+            gh release delete "$tag" --cleanup-tag --yes --repo "$GITHUB_REPOSITORY" || echo "$tag already gone"
+          done
