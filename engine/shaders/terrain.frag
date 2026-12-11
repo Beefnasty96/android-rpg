@@ -10,6 +10,7 @@ layout(location = 3) in vec4 vMaterial;   // forest floor, dry grass, dirt, lush
 layout(location = 4) in vec3 vTex;        // xy: texture-space x/z, z: height above sea level
 layout(location = 5) in vec4 vMaterial2;  // snow, desert sand, mud, fungal moss
 layout(location = 6) in float vRocky;     // bare rock on gentle ground
+layout(location = 7) in vec2 vRoad;       // signed distance from a road's centre (m), its half width (m)
 layout(location = 0) out vec4 outColor;
 
 // Height-based blend: where a layer is partly present, its "taller" texels (pebbles,
@@ -64,6 +65,33 @@ void main() {
 
     float snowW = smoothstep(0.25, 0.75, vMaterial2.x + (macroA - 0.5) * 0.35) * (1.0 - smoothstep(0.28, 0.45, slope));
     if (snowW > 0.001) c = layerBlend(c, texture(tex, vec3(uv * 0.625, TEX_SNOW)), snowW);
+
+    // Roads: dirt tracks, gravel regional roads and passes, paved Crown roads. Drawn from the
+    // per-vertex signed distance to the centre line, so edges stay sharp at any distance.
+    if (vRoad.y > 0.5) {
+        float wob = (texture(tex, vec3(p / 9.0, TEX_DIRT)).a - 0.5) * 0.6;
+        float edgeD = abs(vRoad.x) - vRoad.y + wob;
+        float roadW = 1.0 - smoothstep(-0.35, 0.35, edgeD);
+        // A worn verge of trampled ground just outside the edge.
+        float verge = (1.0 - smoothstep(0.0, 1.6, edgeD)) * (1.0 - roadW);
+        if (verge > 0.001) c = mix(c, texture(tex, vec3(uv * 0.9, TEX_DIRT)).rgb * 0.95, verge * 0.55);
+        if (roadW > 0.001) {
+            vec3 dirt = texture(tex, vec3(uv * 0.8 + 0.37, TEX_DIRT)).rgb * vec3(1.02, 0.95, 0.85);
+            // Wheel ruts along tracks and regional roads.
+            float rut = smoothstep(0.25, 0.0, abs(abs(vRoad.x) - vRoad.y * 0.55)) * 0.18;
+            dirt *= 1.0 - rut;
+            vec3 gravel = mix(texture(tex, vec3(uv * 1.6, TEX_ROCK)).rgb, texture(tex, vec3(uv * 0.9 + 0.2, TEX_SAND)).rgb, 0.5) * 0.95;
+            // Paving: rock texture at small scale broken into slabs by a dark joint grid along the road.
+            vec2 q = p * 1.1;
+            vec2 cell = abs(fract(q + vec2(0.5 * floor(q.y), 0.0)) - 0.5);
+            float joint = smoothstep(0.44, 0.49, max(cell.x, cell.y));
+            vec3 paved = texture(tex, vec3(p / 2.2, TEX_ROCK)).rgb * vec3(1.05, 1.0, 0.95) * (1.0 - 0.45 * joint);
+            float tier = vRoad.y;
+            vec3 road = mix(dirt, gravel, smoothstep(2.0, 2.9, tier));
+            road = mix(road, paved, smoothstep(3.3, 3.8, tier));
+            c = mix(c, road, roadW);
+        }
+    }
 
     c *= 0.88 + 0.24 * macroA;
     // Patches of lusher, darker grass a couple of hundred meters across.

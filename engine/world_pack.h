@@ -24,6 +24,10 @@ struct WorldTileData {
     std::vector<float> height;  // (quads+1)^2 samples, metres above sea level
     std::vector<float> water;   // water surface height, 0 = dry
     std::vector<uint8_t> region;  // Region id per sample (biome.h)
+    // Version 3 packs: roads and settlement spots, per sample.
+    std::vector<uint8_t> roadInfo;  // bit 0 settlement clearing, bits 1-3 road code (0 none,
+                                    // 1 track, 2 regional road, 3 mountain pass, 4 Crown road)
+    std::vector<uint8_t> roadDist;  // signed distance from the road's centre line, half metres + 128
 };
 
 class WorldPack {

@@ -60,7 +60,12 @@ bool Game::init(const std::string& packPath) {
     spawnYaw_ = terrain_.spawnYaw();
     terrain_.ensureLoaded(s.x, s.z);
     terrain_.update(s.x, s.z);
-    spawn_ = findSpawn(s);
+    // A spawn on a road (version 3 packs) is used as it is; older packs give a rough spot
+    // that is refined to a lakeside rise.
+    if (terrain_.roadEdgeDistance(s.x, s.z) < 0.0f)
+        spawn_ = DVec3{s.x, terrain_.heightAt(s.x, s.z), s.z};
+    else
+        spawn_ = findSpawn(s);
     player_.pos = spawn_;
     player_.yaw = spawnYaw_;
     player_.pitch = -0.05f;

@@ -20,8 +20,8 @@ Pipeline:
 Usage:
   python3 build_island.py OUT.mwp [--work DIR] [--jobs N] [--tiles x0,z0,x1,z1]
 
-Pack format (little endian), version 2:
-  char[4] "MWP1"; u32 version=2; u32 tileQuads; f32 spacing; u32 tilesX; u32 tilesZ;
+Pack format (little endian), version 3:
+  char[4] "MWP1"; u32 version=3; u32 tileQuads; f32 spacing; u32 tilesX; u32 tilesZ;
   f64 originX; f64 originY        (unused for the island: 0, 0)
   f32 base; f32 quant             (height = base + q * quant)
   f32 spawnX; f32 spawnZ; f32 spawnYaw; u32 reserved
@@ -29,12 +29,15 @@ Pack format (little endian), version 2:
   then tile blobs: zlib( delta_rows(u16 height) + delta_rows(u16 water) + delta_rows(u16 biome) ),
   each (Q+1)^2 samples. water 0 = dry, else surface = base + q * quant.
   biome ids: 0 ocean, 1 arctic, 2 forest, 3 plains, 4 swamp, 5 mushroom forest, 6 desert,
-  7 jungle, 8 mountains (keep in sync with engine/biome.h).
+  7 jungle, 8 mountains (keep in sync with engine/biome.h). Version 3 packs the biome u16 as
+  bits 0-3 biome, bit 4 settlement clearing, bits 5-7 road code, bits 8-15 road signed distance
+  (see build_tile). The overview stores plain biome ids.
 Sea level is 0 m, but the sea surface is stored one step above it (+0.09 m), because a
 stored 0 means "dry".
 Game coordinates: x east, z south, metres from the north-west corner of the map.
 """
 import argparse
+import json
 import math
 import os
 import struct
@@ -178,6 +181,7 @@ def prepare(npz):
     log(f"design grid {n}x{n}: {nl} lakes")
     recv, acc, flat = stream_routing(H, land, lake, lab, levels, d["moist"], n, bio)
     build_rivers(land, lake, recv, acc, filled, n, lab, levels, bio, flat)
+    prepare_roads()
 
 
 def stream_routing(H, land, lake, lab, levels, moist, n, bio):
@@ -500,6 +504,172 @@ def build_rivers(land, lake, recv, acc, filled, n, lakelab, lakelevels, bio, fla
     log(f"rivers: {kept} channels, {len(S)} segments, {len(V) * 0.09:.0f} km")
 
 
+
+
+# ------------------------------------------------------------------------------- roads
+# Roads and settlement spots come from roads.json (tools/island/roads/export_roads.py).
+# Each road chain's control points are smoothed into a curve. Every terrain sample near a
+# road stores its signed distance from the centre line and the road's half width; the game
+# draws the road surface from those, and the ground is levelled across the road.
+ROADS_JSON = os.path.join(HERE, "roads.json")
+ROAD_HALF = {1: 1.5, 2: 2.5, 3: 3.0, 4: 4.0}   # track, regional road, mountain pass, Crown road (metres)
+ROAD_CODE = {1: 1, 2: 2, 3: 3, 4: 4}           # stored in bits 5-7 of the sample's region field
+ROAD_NEAR = 45.0      # samples this close to a road store its distance (covers every quad it crosses)
+ROAD_LEVEL = 14.0     # the ground is eased to the road's height this far beyond its edge
+
+
+def chaikin(pts, it=3):
+    for _ in range(it):
+        if len(pts) < 3:
+            return pts
+        q = [pts[0]]
+        for a, b in zip(pts[:-1], pts[1:]):
+            q.append(0.75 * a + 0.25 * b)
+            q.append(0.25 * a + 0.75 * b)
+        q.append(pts[-1])
+        pts = np.array(q)
+    return pts
+
+
+def prepare_roads():
+    if not os.path.exists(ROADS_JSON):
+        G["roadB"], G["setl"] = {}, np.zeros((0, 3))
+        G["roadTree"] = None
+        return
+    R = json.load(open(ROADS_JSON))
+    A, B, T = [], [], []
+    for r in R["roads"]:
+        p = chaikin(np.array(r["pts"], np.float64), 3)
+        # densify to <= 40 m segments
+        q = [p[0]]
+        for a, b in zip(p[:-1], p[1:]):
+            n = max(1, int(np.ceil(np.hypot(*(b - a)) / 40.0)))
+            for k in range(1, n + 1):
+                q.append(a + (b - a) * k / n)
+        q = np.array(q)
+        A.append(q[:-1]); B.append(q[1:]); T.append(np.full(len(q) - 1, r["tier"]))
+    A, B, T = np.vstack(A), np.vstack(B), np.concatenate(T)
+    lo = np.minimum(A, B) - ROAD_NEAR - 5
+    hi = np.maximum(A, B) + ROAD_NEAR + 5
+    buckets = {}
+    for i in range(len(A)):
+        for tz in range(max(0, int(lo[i, 1] // TILE_M)), min(TILES - 1, int(hi[i, 1] // TILE_M)) + 1):
+            for tx in range(max(0, int(lo[i, 0] // TILE_M)), min(TILES - 1, int(hi[i, 0] // TILE_M)) + 1):
+                buckets.setdefault(tz * TILES + tx, []).append(i)
+    G["roadA"], G["roadBv"], G["roadT"] = A, B, T
+    G["roadB"] = {k: np.array(v) for k, v in buckets.items()}
+    G["roadTree"] = cKDTree(np.vstack([A, B[-1:]]))
+    G["setl"] = np.array([(s["x"], s["z"], s["r"]) for s in R["settlements"]], np.float64)
+    G["setlTree"] = cKDTree(G["setl"][:, :2])
+    # Spawn on the Crown road just outside Mossbridge (the seat next to the old lakeside
+    # spawn), facing the town, so the first view shows a road leading into a settlement.
+    global SPAWN, SPAWN_YAW
+    for st in R["settlements"]:
+        if st.get("name") == "Mossbridge":
+            mid = (A + B) / 2
+            d = np.hypot(mid[:, 0] - st["x"], mid[:, 1] - st["z"])
+            ok = np.nonzero((T == 4) & (d > st["r"] + 250) & (d < st["r"] + 1500))[0]
+            ok = ok[np.argsort(d[ok])]
+            # Not where a lake floods the ground (the game would start you swimming).
+            dry = []
+            for i in ok:
+                r_, c_ = nearest_cell(np.array([mid[i, 0]]), np.array([mid[i, 1]]))
+                lk = G["lakelab"][r_[0], c_[0]]
+                if lk == 0 or base_height(mid[i:i + 1, 0], mid[i:i + 1, 1])[0] > G["lakelevel"][lk] + 2:
+                    dry.append(i)
+            if dry:
+                i = dry[0]
+                SPAWN = (float(mid[i, 0]), float(mid[i, 1]))
+                SPAWN_YAW = math.atan2(st["x"] - mid[i, 0], -(st["z"] - mid[i, 1]))
+                log(f"spawn on the road near Mossbridge: {SPAWN[0]:.0f}, {SPAWN[1]:.0f}")
+    km = np.hypot(*(B - A).T).sum() / 1000
+    log(f"roads: {len(A)} segments, {km:.0f} km; {len(G['setl'])} settlements")
+
+
+def surface_height(X, Z):
+    """The ground a road is laid on: the base terrain, or in the swamp the drained level of the
+    swamp (a raised causeway just above its pools)."""
+    h = base_height(X, Z)
+    cz, cx = coarse_coords(X, Z)
+    sw = bilinear(G["swamp"], cz, cx)
+    if sw.max() > 0.05:
+        e = nd.map_coordinates(G["Ecoef"], [cz, cx], order=3, prefilter=False, mode="nearest")
+        lvl = np.maximum(np.floor(e * 2) / 2, 0.5)
+        k = smoothstep(0.3, 0.7, sw)
+        h = h * (1 - k) + (lvl + 0.6) * k
+    return h
+
+
+def apply_roads(X, Z, h, tx, tz):
+    """Levels the ground along roads. Returns (h, signed distance, half width) per sample;
+    half width 0 = no road within ROAD_NEAR."""
+    shape = h.shape
+    sd = np.full(shape, ROAD_NEAR + 20.0)
+    hw = np.zeros(shape)
+    seg = G["roadB"].get(tz * TILES + tx)
+    if seg is None:
+        return h, sd, hw
+    A, B, T = G["roadA"][seg], G["roadBv"][seg], G["roadT"][seg]
+    best = np.full(shape, 1e18)
+    cxs = np.zeros(shape)
+    czs = np.zeros(shape)
+    x0, z0 = tx * TILE_M, tz * TILE_M
+    N = TILE_Q + 1
+    for a, b, t in zip(A, B, T):
+        w = ROAD_HALF[int(t)]
+        reach = ROAD_NEAR + 2
+        i0 = max(0, int((min(a[0], b[0]) - reach - x0) // SPACING))
+        i1 = min(N, int((max(a[0], b[0]) + reach - x0) // SPACING) + 2)
+        j0 = max(0, int((min(a[1], b[1]) - reach - z0) // SPACING))
+        j1 = min(N, int((max(a[1], b[1]) + reach - z0) // SPACING) + 2)
+        if i0 >= i1 or j0 >= j1:
+            continue
+        px = X[j0:j1, i0:i1] - a[0]
+        pz = Z[j0:j1, i0:i1] - a[1]
+        ab = b - a
+        L2 = max(ab @ ab, 1e-9)
+        u = np.clip((px * ab[0] + pz * ab[1]) / L2, 0, 1)
+        ex, ez = px - u * ab[0], pz - u * ab[1]
+        d = np.sqrt(ex * ex + ez * ez)
+        # Wider roads win where two meet, so a track never cuts a stripe across a Crown road.
+        key = d - w
+        cur = best[j0:j1, i0:i1]
+        m = key < cur
+        if not m.any():
+            continue
+        cur[m] = key[m]
+        side = np.sign(ab[0] * pz - ab[1] * px)
+        side[side == 0] = 1
+        sd[j0:j1, i0:i1][m] = (side * d)[m]
+        hw[j0:j1, i0:i1][m] = w
+        cxs[j0:j1, i0:i1][m] = (a[0] + u * ab[0])[m]
+        czs[j0:j1, i0:i1][m] = (a[1] + u * ab[1])[m]
+    near = np.abs(sd) < ROAD_NEAR
+    hw = np.where(near, hw, 0.0)
+    d = np.abs(sd)
+    lev = near & (d < hw + ROAD_LEVEL)
+    if lev.any():
+        hc = surface_height(cxs[lev], czs[lev])
+        k = 1 - smoothstep(hw[lev] + 1.5, hw[lev] + ROAD_LEVEL, d[lev])
+        h = h.copy()
+        h[lev] = h[lev] + (hc - h[lev]) * k
+    return h, sd, hw
+
+
+def clearings(X, Z):
+    """True where a settlement will stand: trees and bushes are left out there."""
+    S = G["setl"]
+    if len(S) == 0:
+        return np.zeros(X.shape, bool)
+    cx, cz = X.mean(), Z.mean()
+    idx = G["setlTree"].query_ball_point([cx, cz], TILE_M * 0.75 + 1000)
+    out = np.zeros(X.shape, bool)
+    edge = 1 + 0.18 * fbm(X, Z, 260, 3, 61)
+    for i in idx:
+        sx, sz, r = S[i]
+        out |= np.hypot(X - sx, Z - sz) < r * edge
+    return out
+
 # ------------------------------------------------------------------------------- tiles
 # ------------------------------------------------------------------------------- ponds
 POND_CELL = 3000.0     # one candidate pond per 3 km square: ~10,000 ponds and small lakes,
@@ -543,6 +713,12 @@ def pond_at(ix, iz):
     dr, _ = G["rTree"].query([cxp, czp])
     if dr < r * rho_max * 1.35 + 150:
         return None           # keep clear of streams
+    if G.get("roadTree") is not None:
+        if G["roadTree"].query([cxp, czp])[0] < r * rho_max * 1.35 + 80:
+            return None       # keep roads dry
+        ds, k = G["setlTree"].query([cxp, czp])
+        if ds < r * rho_max * 1.35 + G["setl"][k, 2] + 100:
+            return None       # and settlement spots
     return cxp, czp, r, lvl, hs[4], rho_max
 
 
@@ -608,6 +784,11 @@ def build_tile(tx, tz):
         pool = (sw > 0.5) & (h < lvl)
         water = np.where(pool, lvl, water)
 
+    h, road_sd, road_hw = apply_roads(X, Z, h, tx, tz)
+    # Every sample of a quad the road crosses (up to ~21 m from its centre at 30 m spacing).
+    on_road = (road_hw > 0) & (np.abs(road_sd) < road_hw + 22)
+    clear = clearings(X, Z)
+
     h, water = add_ponds(X, Z, h, water, tx, tz)
 
     # Lakes.
@@ -621,6 +802,10 @@ def build_tile(tx, tz):
         deep = np.minimum(3 + 9 * dist, 45) * (0.8 + 0.4 * smoothstep(-0.4, 0.6, fbm(X, Z, 1800, 3, 51)))
         bed = np.minimum(h, lvl - 2.5 - deep)
         h = h + (bed - h) * core
+        # Roads stay dry: where one runs along or across a lake it rides on a causeway just
+        # above the water (the lake fills low ground up to its level, which can reach past the
+        # shore of the design map).
+        h = np.where(on_road & (lab > 0) & (h < lvl + 0.4), lvl + 0.4, h)
         wet = (lab > 0) & (h < lvl)
         water = np.where(wet, np.maximum(water, lvl), water)
 
@@ -667,6 +852,8 @@ def build_tile(tx, tz):
         inland = (lvl > SEA + 1.0) & (bilinear(G["lakecore"], cz, cx) < 0.02) & (wid > 0)
         levee = lvl + 0.4 - np.maximum(d - wid - 15, 0) * 0.2
         carved = np.where(inland & (d >= wid) & (d < wid + 60), np.maximum(carved, levee), carved)
+        # Where a road crosses, the river runs over a shallow, paved ford (bridges come later).
+        carved = np.where(on_road & (d < wid + 30), np.maximum(carved, np.minimum(h, lvl - 0.45)), carved)
         h = np.where(near, carved, h)
         inriver = d < wid + 12
         water = np.where(inriver, np.maximum(water, lvl), water)
@@ -679,7 +866,16 @@ def build_tile(tx, tz):
 
     hq = np.clip(np.round((h - BASE) / QUANT), 0, QMAX).astype(np.uint16)
     wq = np.where(water > 0, np.clip(np.round((water - BASE) / QUANT), 1, QMAX), 0).astype(np.uint16)
-    raw = delta_rows(hq).tobytes() + delta_rows(wq).tobytes() + delta_rows(biome).tobytes()
+    # Region field (version 3): bits 0-3 region id, bit 4 settlement clearing, bits 5-7 road
+    # code (0 none, 1 track, 2 regional road, 3 pass, 4 Crown road), bits 8-15 signed distance
+    # from the road's centre line in half metres + 128.
+    code = np.zeros(h.shape, np.uint16)
+    for t, c in ROAD_CODE.items():
+        code[road_hw == ROAD_HALF[t]] = c
+    sdq = np.clip(np.round(road_sd * 2) + 128, 0, 255).astype(np.uint16)
+    sdq[code == 0] = 0
+    field = biome | (clear & (biome != B_OCEAN)).astype(np.uint16) << 4 | code << 5 | sdq << 8
+    raw = delta_rows(hq).tobytes() + delta_rows(wq).tobytes() + delta_rows(field).tobytes()
     flags = 1 if (biome != B_OCEAN).any() else 0
     return tx, tz, zlib.compress(raw, 9), flags, h, water, biome
 
@@ -758,7 +954,7 @@ def main():
 
 
 def make_header(overview_offset):
-    header = b"MWP1" + struct.pack("<IIfIIddfffffI", 2, TILE_Q, SPACING, TILES, TILES, 0.0, 0.0,
+    header = b"MWP1" + struct.pack("<IIfIIddfffffI", 3, TILE_Q, SPACING, TILES, TILES, 0.0, 0.0,
                                    BASE, QUANT, SPAWN[0], SPAWN[1], SPAWN_YAW, overview_offset)
     assert len(header) == 64
     return header
@@ -792,7 +988,19 @@ def preview(path, h, w, b):
     shade = np.clip(0.8 + (-gx - gy) * 3.0, 0.45, 1.3)
     img *= shade[..., None]
     img[w > 0] = (60, 120, 175)
-    Image.fromarray(np.clip(img, 0, 255).astype(np.uint8)).save(path)
+    im = Image.fromarray(np.clip(img, 0, 255).astype(np.uint8))
+    if os.path.exists(ROADS_JSON):
+        from PIL import ImageDraw
+        R = json.load(open(ROADS_JSON))
+        dr = ImageDraw.Draw(im)
+        px = 480.0   # metres per preview pixel
+        col = {1: (120, 80, 40), 2: (170, 70, 30), 3: (230, 150, 40), 4: (220, 30, 30)}
+        for r in sorted(R["roads"], key=lambda r: r["tier"]):
+            dr.line([(x / px, z / px) for x, z in r["pts"]], fill=col[r["tier"]], width=2 if r["tier"] == 4 else 1)
+        for st in R["settlements"]:
+            x, z, rr = st["x"] / px, st["z"] / px, max(1.5, st["r"] / px)
+            dr.ellipse([x - rr, z - rr, x + rr, z + rr], fill=(255, 255, 255))
+    im.save(path)
     log(f"wrote {path}")
 
 

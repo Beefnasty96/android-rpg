@@ -25,11 +25,11 @@ import java.io.File;
  */
 public class GameActivity extends NativeActivity {
     // Keep in sync with kWorldFile in android_main.cpp.
-    static final String WORLD_FILE = "island-v3.mwp";
+    static final String WORLD_FILE = "island-v4.mwp";
     static final String WORLD_URL =
-            "https://github.com/Beefnasty96/android-rpg/releases/download/island-v3/island-v3.mwp";
+            "https://github.com/Beefnasty96/android-rpg/releases/download/island-v4/island-v4.mwp";
     // World files from earlier builds that are no longer used.
-    static final String[] OLD_WORLD_FILES = {"michigan-v1.mwp", "michigan-v1.mwp.part", "island-v1.mwp", "island-v1.mwp.part", "island-v2.mwp", "island-v2.mwp.part"};
+    static final String[] OLD_WORLD_FILES = {"michigan-v1.mwp", "michigan-v1.mwp.part", "island-v1.mwp", "island-v1.mwp.part", "island-v2.mwp", "island-v2.mwp.part", "island-v3.mwp", "island-v3.mwp.part"};
     static final String PREF_DOWNLOAD = "downloadId_" + WORLD_FILE;
 
     private final Handler handler = new Handler(Looper.getMainLooper());
@@ -81,7 +81,7 @@ public class GameActivity extends NativeActivity {
             getSystemService(DownloadManager.class).remove(old);
             prefs.edit().remove("downloadId").apply();
         }
-        for (String oldIslandFile : new String[] {"island-v1.mwp", "island-v2.mwp"}) {  // earlier island builds
+        for (String oldIslandFile : new String[] {"island-v1.mwp", "island-v2.mwp", "island-v3.mwp"}) {  // earlier island builds
             long oldIsland = prefs.getLong("downloadId_" + oldIslandFile, -1);
             if (oldIsland != -1) {
                 getSystemService(DownloadManager.class).remove(oldIsland);
