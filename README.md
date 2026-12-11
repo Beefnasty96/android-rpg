@@ -28,6 +28,10 @@ installs from your browser if Android asks. New builds install over the old one.
   the Greyspine Mountains down the west, Elderwood forest, the Sunmeadows plains, the Sporehollow
   mushroom forest in a sunken crater, the Murkfen swamp, the Saltwaste desert and the jungles of
   the Verdant Wilds, with lakes, rivers and ocean all around.
+- Roads (`tools/island/roads/`, `tools/island/roads.json`): paved Crown roads between the 20
+  regional seats, gravel regional roads and mountain passes, dirt tracks to villages, with shallow
+  fords at rivers and causeways over flooded ground. Trees are cleared at the 490 spots where the
+  capital, seats, towns and villages will be built. You start on the road outside Mossbridge.
 - First-person walking, jumping, swimming, steep-slope blocking.
 - Painted ground textures (grass, dry meadow, forest floor, dirt, rock, sand, snow, mud, fungal
   moss) chosen per region (`engine/biome.cpp`, `engine/textures.cpp`, `engine/shaders/terrain.frag`).
@@ -47,9 +51,9 @@ installs from your browser if Android asks. New builds install over the old one.
 - Shaders: edit `engine/shaders/*`, then run `tools/compile_shaders.sh` (needs glslangValidator).
 - World design: `tools/island/layout.py` sets the continent's shape, mountain ranges and regions;
   `python3 tools/island/continent_map.py tools/island/layout.py OUT_DIR` draws the flat map.
-- World data: `python3 tools/island/build_island.py island-v3.mwp` builds the full 30 m pack
+- World data: `python3 tools/island/build_island.py island-v4.mwp` builds the full 30 m pack
   (about 25 minutes on 4 cores; `--tiles x0,z0,x1,z1` builds a few tiles for testing). The
-  "Build world data" workflow does this on GitHub and publishes the `island-v3` release, which the
+  "Build world data" workflow does this on GitHub and publishes the `island-v4` release, which the
   app downloads on first launch.
 - Screenshots without a GPU: build `desktop/` with CMake and run
-  `rpg_screenshot <island-v3.mwp> <out_prefix>` with a Vulkan driver such as lavapipe.
+  `rpg_screenshot <island-v4.mwp> <out_prefix>` with a Vulkan driver such as lavapipe.

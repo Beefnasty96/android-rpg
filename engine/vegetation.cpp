@@ -494,9 +494,15 @@ void Vegetation::generate(PropCell& c) const {
             Region region = (Region)t.regionAt(wox + x, woz + z);
             Biome b = biomeAt((float)(wox + x), (float)(woz + z), slope, sand, h, region);
 
+            // Roads and settlement spots stay open: nothing grows on a road or within a few
+            // metres of it, and the clearings where towns and villages will stand are bare.
+            float roadEdge = t.roadEdgeDistance(wox + x, woz + z);
+            bool clearing = t.inClearing(wox + x, woz + z);
+            bool keepOpen = clearing || roadEdge < 3.0f;
+
             float rTree = hash01(gx, gz, 3u);
-            float treeDensity = b.trees;
-            float bushDensity = b.bushes * (1 - sand * 0.7f) * (1 - smoothstepf(0.25f, 0.4f, slope)) *
+            float treeDensity = keepOpen ? 0.0f : b.trees;
+            float bushDensity = keepOpen ? 0.0f : b.bushes * (1 - sand * 0.7f) * (1 - smoothstepf(0.25f, 0.4f, slope)) *
                                 (1 - b.snow * 0.6f);
 
             PropInstance in{};
@@ -615,6 +621,8 @@ void Vegetation::generate(PropCell& c) const {
             // Rocks, independent of plants: scattered pebbles to boulders, many on steep ground.
             float rockDensity = 0.004f + 0.07f * smoothstepf(0.12f, 0.32f, slope) + 0.012f * b.dirt +
                                 b.rocks + 0.02f * b.snow;
+            if (clearing) rockDensity *= 0.15f;
+            if (roadEdge < 4.0f) rockDensity = 0.0f;  // rocks are jittered up to ~2 m
             if (rocks < rockCap && hash01(gx, gz, 10u) < rockDensity) {
                 PropInstance r{};
                 float big = smoothstepf(0.12f, 0.35f, slope);

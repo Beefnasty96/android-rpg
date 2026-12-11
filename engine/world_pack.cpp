@@ -41,7 +41,7 @@ bool WorldPack::open(const std::string& path) {
     }
     Header h;
     if (std::fread(&h, sizeof(h), 1, file_) != 1 || std::memcmp(h.magic, "MWP1", 4) != 0 ||
-        (h.version != 1 && h.version != 2)) {
+        (h.version < 1 || h.version > 3)) {
         LOGE("Not a world pack: %s", path.c_str());
         close();
         return false;
@@ -93,6 +93,8 @@ bool WorldPack::loadTile(int tx, int tz, WorldTileData& out) {
     out.height.resize(n);
     out.water.resize(n);
     out.region.assign(n, kRegionForest);
+    out.roadInfo.assign(n, 0);
+    out.roadDist.assign(n, 0);
     // Rows are delta-coded: each value is stored as the difference from its left neighbour.
     for (int layer = 0; layer < layers; ++layer) {
         const uint16_t* src = raw.data() + layer * n;
@@ -103,7 +105,11 @@ bool WorldPack::loadTile(int tx, int tz, WorldTileData& out) {
                 size_t i = (size_t)r * side + c;
                 if (layer == 0) out.height[i] = base_ + acc * quant_;
                 else if (layer == 1) out.water[i] = acc ? base_ + acc * quant_ : 0.0f;
-                else out.region[i] = (uint8_t)std::min<int>(acc, kRegionCount - 1);
+                else if (version_ >= 3) {
+                    out.region[i] = (uint8_t)std::min<int>(acc & 0x0F, kRegionCount - 1);
+                    out.roadInfo[i] = (uint8_t)(((acc >> 4) & 1) | (((acc >> 5) & 7) << 1));
+                    out.roadDist[i] = (uint8_t)(acc >> 8);
+                } else out.region[i] = (uint8_t)std::min<int>(acc, kRegionCount - 1);
             }
         }
     }

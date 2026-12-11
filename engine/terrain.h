@@ -60,6 +60,7 @@ struct TerrainTile {
     std::vector<float> height, water;
     std::vector<uint8_t> sand;
     std::vector<uint8_t> region;  // Region id per sample
+    std::vector<uint8_t> roadInfo, roadDist;  // see WorldTileData
     // Mesh data for the renderer.
     std::vector<TerrainVertex> vertices;
     std::vector<TerrainChunk> chunks;
@@ -91,6 +92,11 @@ public:
     float sandAt(double x, double z) const;    // shoreline sand amount 0..1
     float slopeAt(double x, double z) const;   // 1 - normal.y: 0 flat, ~0.3 steep
     uint8_t regionAt(double x, double z) const;  // Region id (biome.h) of the nearest sample
+    // Distance from the edge of the nearest road in metres (negative = on the road), or a
+    // large value where there is none. Interpolated like the terrain mesh, so it matches the
+    // road drawn on the ground.
+    float roadEdgeDistance(double x, double z) const;
+    bool inClearing(double x, double z) const;  // a settlement spot: no trees or bushes
 
     DVec3 spawn() const;
     float spawnYaw() const { return spawnYaw_; }

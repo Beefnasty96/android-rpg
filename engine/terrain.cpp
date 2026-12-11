@@ -188,6 +188,57 @@ uint8_t Terrain::regionAt(double wx, double wz) const {
     return t->region[(size_t)(gz - tz * tileQuads_) * t->side + (gx - tx * tileQuads_)];
 }
 
+namespace {
+// Road half width in metres for a road code (tools/island/build_island.py ROAD_HALF).
+float roadHalfWidth(int code) {
+    static const float kHalf[8] = {0.0f, 1.5f, 2.5f, 3.0f, 4.0f, 0.0f, 0.0f, 0.0f};
+    return kHalf[code & 7];
+}
+}  // namespace
+
+float Terrain::roadEdgeDistance(double wx, double wz) const {
+    double fx = wx / spacing_, fz = wz / spacing_;
+    int x0 = (int)std::floor(fx), z0 = (int)std::floor(fz);
+    float tx = (float)(fx - x0), tz = (float)(fz - z0);
+    bool any = false;
+    auto s = [&](int gx, int gz, float& sd, float& hw) {
+        gx = std::clamp(gx, 0, tilesX_ * tileQuads_);
+        gz = std::clamp(gz, 0, tilesZ_ * tileQuads_);
+        int ttx = std::min(gx / tileQuads_, tilesX_ - 1), ttz = std::min(gz / tileQuads_, tilesZ_ - 1);
+        const TerrainTile* t = tileAt(ttx, ttz);
+        sd = 64.0f; hw = 0.0f;
+        if (!t || t->roadInfo.empty()) return;
+        size_t i = (size_t)(gz - ttz * tileQuads_) * t->side + (gx - ttx * tileQuads_);
+        int code = (t->roadInfo[i] >> 1) & 7;
+        if (!code) return;
+        any = true;
+        sd = (t->roadDist[i] - 128) * 0.5f;
+        hw = roadHalfWidth(code);
+    };
+    float d00, h00, d10, h10, d01, h01, d11, h11;
+    s(x0, z0, d00, h00); s(x0 + 1, z0, d10, h10); s(x0, z0 + 1, d01, h01); s(x0 + 1, z0 + 1, d11, h11);
+    if (!any) return 1e9f;
+    float d, h;
+    if (tx > tz) {
+        d = d00 + (d10 - d00) * tx + (d11 - d10) * tz;
+        h = h00 + (h10 - h00) * tx + (h11 - h10) * tz;
+    } else {
+        d = d00 + (d11 - d01) * tx + (d01 - d00) * tz;
+        h = h00 + (h11 - h01) * tx + (h01 - h00) * tz;
+    }
+    if (h < 0.5f) return 1e9f;
+    return std::abs(d) - h;
+}
+
+bool Terrain::inClearing(double wx, double wz) const {
+    int gx = std::clamp((int)std::lround(wx / spacing_), 0, tilesX_ * tileQuads_);
+    int gz = std::clamp((int)std::lround(wz / spacing_), 0, tilesZ_ * tileQuads_);
+    int tx = std::min(gx / tileQuads_, tilesX_ - 1), tz = std::min(gz / tileQuads_, tilesZ_ - 1);
+    const TerrainTile* t = tileAt(tx, tz);
+    if (!t || t->roadInfo.empty()) return false;
+    return t->roadInfo[(size_t)(gz - tz * tileQuads_) * t->side + (gx - tx * tileQuads_)] & 1;
+}
+
 float Terrain::slopeAt(double wx, double wz) const {
     float e = spacing_;
     float dx = heightAt(wx + e, wz) - heightAt(wx - e, wz);
@@ -219,6 +270,8 @@ std::shared_ptr<TerrainTile> Terrain::buildTile(int tx, int tz) {
     t.height = std::move(data.height);
     t.water = std::move(data.water);
     t.region = std::move(data.region);
+    t.roadInfo = std::move(data.roadInfo);
+    t.roadDist = std::move(data.roadDist);
     const size_t n = (size_t)S * S;
     auto H = [&](int x, int z) {
         return t.height[(size_t)std::clamp(z, 0, S - 1) * S + std::clamp(x, 0, S - 1)];
@@ -262,8 +315,15 @@ std::shared_ptr<TerrainTile> Terrain::buildTile(int tx, int tz) {
             size_t i = (size_t)z * S + x;
             Biome b = biomeAt((float)(t.origin.x + x * spacing_), (float)(t.origin.z + z * spacing_),
                               1.0f - ny, t.sand[i] / 127.0f, t.height[i], (Region)t.region[i]);
+            // Settlement spots are open ground: no dark forest floor (which also reads as
+            // canopy from afar), so clearings show up from the air.
+            if (t.roadInfo[i] & 1) { b.forest *= 0.15f; b.mud *= 0.5f; }
+            // Roads: signed distance from the centre line (0.5 = centre) and half width / 8.
+            int code = (t.roadInfo[i] >> 1) & 7;
+            float roadD = code ? t.roadDist[i] / 255.0f : 1.0f;
+            float roadW = code ? roadHalfWidth(code) / 8.0f : 0.0f;
             const float vals[12] = {b.forest, b.dry, b.dirt, b.lush, b.snow, b.desert, b.mud, b.fungal,
-                                    b.rocky, t.region[i] / 255.0f, 0, 0};
+                                    b.rocky, t.region[i] / 255.0f, roadD, roadW};
             for (int k = 0; k < 12; ++k)
                 material[i * 12 + k] = (uint8_t)std::lround(std::clamp(vals[k], 0.0f, 1.0f) * 255);
         }

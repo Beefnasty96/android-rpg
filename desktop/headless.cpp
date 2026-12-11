@@ -1,6 +1,7 @@
 // Renders the world from a few camera positions into PPM images, no window needed.
 // Usage: rpg_screenshot island-v3.mwp out_prefix [width height]
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iterator>
@@ -177,9 +178,16 @@ int main(int argc, char** argv) {
     DVec3 creekPlains = byWater(0.47, 0.47, yCreek);
     DVec3 pondJungle = byWater(0.50, 0.86, yPondJ);
 
+    // The spawn faces a settlement spot about 850 m along the road (version 3 packs).
+    const DVec3 town{spawn.x + std::sin(sy) * 850.0, 0.0, spawn.z - std::cos(sy) * 850.0};
     struct Shot { const char* name; DVec3 at; float yaw; float walk; float lift; float pitch; float flyAlt = 0; };
     const Shot shots[] = {
         {"spawn", spawn, sy, 0.0f, 0.0f, -0.05f},
+        {"road_down", spawn, sy, 0.0f, 0.0f, -0.45f},
+        {"road_aerial", spawn, sy, 0.0f, 0.0f, -0.40f, 60.0f},
+        {"road_behind", spawn, sy + kPi, 0.0f, 0.0f, -0.08f},
+        {"town_aerial", town, sy, 0.0f, 0.0f, -0.9f, 700.0f},
+        {"town_high", town, sy + 0.5f, 0.0f, 0.0f, -0.7f, 2500.0f},
         {"inland", spawn, sy + 3.1f, 0.0f, 0.0f, -0.05f},
         {"aerial", spawn, sy + 0.6f, 0.0f, 250.0f, -0.35f},
         {"meadow", meadow, kPi * 0.5f, 0.0f, 0.0f, -0.04f},
@@ -213,7 +221,10 @@ int main(int argc, char** argv) {
         {"fly_very_high", DVec3{0.45 * 840000, 0, 0.62 * 840000}, 0.0f, 0.0f, 0.0f, -0.55f, 12000.0f},
     };
     InputState idle;
+    const char* only = std::getenv("RPG_SHOTS");  // optional comma-separated list of shot names
     for (const Shot& s : shots) {
+        if (only && !std::strstr((std::string(",") + only + ",").c_str(), (std::string(",") + s.name + ",").c_str()))
+            continue;
         Player& p = game.player();
         p.pos = s.at;
         p.yaw = s.yaw;

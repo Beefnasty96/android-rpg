@@ -1,7 +1,7 @@
 name: Build world data
 
 # Builds the island continent world pack (tools/island) and publishes it as the
-# "island-v3" release, which the app downloads on first launch. Then removes older world
+# "island-v4" release, which the app downloads on first launch. Then removes older world
 # releases, which nothing uses any more.
 on:
   push:
@@ -31,22 +31,23 @@ jobs:
       - name: Build the world pack
         run: |
           mkdir -p out
-          python3 tools/island/build_island.py out/island-v3.mwp --work /tmp/work
+          python3 tools/island/build_island.py out/island-v4.mwp --work /tmp/work
           ls -la out
 
       - name: Publish
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: island-v3
-          name: World data v3 (island continent)
+          tag_name: island-v4
+          name: World data v4 (island continent)
           body: |
             The island continent: about 250,000 km2 of land at 30 m detail, with arctic, forest,
-            plains, swamp, mushroom forest, desert, jungle and mountain regions, lakes and rivers.
+            plains, swamp, mushroom forest, desert, jungle and mountain regions, lakes and rivers,
+            about 8,200 km of roads and tracks, and cleared ground at 490 future town and village spots.
             Built by tools/island/build_island.py. The game downloads this automatically on first launch.
           files: |
-            out/island-v3.mwp
-            out/island-v3_preview.png
-            out/island-v3_map_labeled.png
+            out/island-v4.mwp
+            out/island-v4_preview.png
+            out/island-v4_map_labeled.png
           prerelease: true
           make_latest: false
 
@@ -54,6 +55,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          for tag in world-v1 island-v1 island-v2; do
+          for tag in world-v1 island-v1 island-v2 island-v3; do
             gh release delete "$tag" --cleanup-tag --yes --repo "$GITHUB_REPOSITORY" || echo "$tag already gone"
           done
