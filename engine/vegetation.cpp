@@ -192,7 +192,7 @@ void Vegetation::generate(PropCell& c) const {
     placed.reserve(1024);
     uint32_t rocks = 0, rockCap = (uint32_t)(perSide_ * perSide_ / 4);
     float minY = 1e9f, maxY = -1e9f;
-    auto height = [](uint32_t type) { return propInfo(type).height; };
+    auto height = [](uint32_t type) { return propInfo(type).height * 1.2f; };  // models vary in height
 
     // Test showcases touching this cell: their area is cleared, then their props planted.
     std::vector<const Showcase*> shows;
@@ -293,10 +293,12 @@ void Vegetation::generate(PropCell& c) const {
                 in.extra[1] = (uint8_t)(drawDistance((PropType)type) / 16.0f);
                 int sx = std::min(kPropSubBlocks - 1, (int)((x - ox) / subSize));
                 int sz = std::min(kPropSubBlocks - 1, (int)((z - oz) / subSize));
-                placed.push_back({in, (uint32_t)(type * kPropSubBlockCount + sz * kPropSubBlocks + sx)});
+                uint32_t variant = std::min(kPropVariants - 1, (uint32_t)(hash01(gx, gz, 30u) * kPropVariants));
+                in.extra[2] = (uint8_t)variant;
+                placed.push_back({in, propBucket((uint32_t)type, (uint32_t)(sz * kPropSubBlocks + sx), variant)});
                 minY = std::min(minY, in.pos[1] - 1.0f);
                 maxY = std::max(maxY, in.pos[1] + height(type) * in.scale);
-                float trunk = propInfo(type).trunk;
+                float trunk = propInfo(type).trunk * kVariantWidth[variant];
                 if (trunk > 0) c.colliders.insert(c.colliders.end(), {x, z, trunk * in.scale});
             }
 
@@ -321,7 +323,9 @@ void Vegetation::generate(PropCell& c) const {
                 r.extra[1] = (uint8_t)(drawDistance(kPropRock) / 16.0f);
                 int sx = std::clamp((int)((rx - ox) / subSize), 0, kPropSubBlocks - 1);
                 int sz = std::clamp((int)((rz - oz) / subSize), 0, kPropSubBlocks - 1);
-                placed.push_back({r, (uint32_t)(kPropRock * kPropSubBlockCount + sz * kPropSubBlocks + sx)});
+                uint32_t rv = std::min(kPropVariants - 1, (uint32_t)(hash01(gx, gz, 31u) * kPropVariants));
+                r.extra[2] = (uint8_t)rv;
+                placed.push_back({r, propBucket(kPropRock, (uint32_t)(sz * kPropSubBlocks + sx), rv)});
                 minY = std::min(minY, r.pos[1] - 1.0f);
                 maxY = std::max(maxY, r.pos[1] + height(kPropRock) * r.scale);
                 if (r.scale > 0.8f) c.colliders.insert(c.colliders.end(), {rx, rz, 0.95f * r.scale});
@@ -330,11 +334,11 @@ void Vegetation::generate(PropCell& c) const {
         }
 
     for (const Showcase* s : shows)
-        for (size_t k = 0; k < s->types.size(); ++k) {
-            float x = (float)(s->x + (k - (s->types.size() - 1) * 0.5) * s->spacing - wox);
+        for (size_t k = 0; k < s->models.size(); ++k) {
+            float x = (float)(s->x + (k - (s->models.size() - 1) * 0.5) * s->spacing - wox);
             float z = (float)(s->z - woz);
             if (x < 0 || z < 0 || x >= cellSize_ || z >= cellSize_ || x > maxX - 1 || z > maxZ - 1) continue;
-            PropType type = s->types[k];
+            PropType type = (PropType)propTypeOfModel(s->models[k]);
             PropInstance in{};
             in.pos[0] = x; in.pos[1] = heightAt(x, z) - 0.15f; in.pos[2] = z;
             in.rotation = 0.5f;
@@ -342,15 +346,16 @@ void Vegetation::generate(PropCell& c) const {
             setTint(in, 1, 1, 1);
             in.extra[0] = propInfo(type).wind;
             in.extra[1] = (uint8_t)(drawDistance(type) / 16.0f);
+            in.extra[2] = (uint8_t)(s->models[k] % kPropVariants);
             int sx = std::clamp((int)(x / subSize), 0, kPropSubBlocks - 1);
             int sz = std::clamp((int)(z / subSize), 0, kPropSubBlocks - 1);
-            placed.push_back({in, (uint32_t)(type * kPropSubBlockCount + sz * kPropSubBlocks + sx)});
+            placed.push_back({in, propBucket(type, (uint32_t)(sz * kPropSubBlocks + sx), s->models[k] % kPropVariants)});
             minY = std::min(minY, in.pos[1] - 1.0f);
             maxY = std::max(maxY, in.pos[1] + height(type));
         }
 
     // Counting sort into (type, sub-block) buckets.
-    const uint32_t nb = kPropTypeCount * kPropSubBlockCount;
+    const uint32_t nb = kPropModelCount * kPropSubBlockCount;
     std::fill(std::begin(c.ranges), std::end(c.ranges), 0u);
     for (const Placed& p : placed) c.ranges[p.bucket + 1]++;
     for (uint32_t i = 0; i < nb; ++i) c.ranges[i + 1] += c.ranges[i];
@@ -363,9 +368,9 @@ void Vegetation::generate(PropCell& c) const {
     c.boundsMax = Vec3{ox + cellSize_ + 6, maxY, oz + cellSize_ + 6};
 }
 
-void Vegetation::addShowcase(double x, double z, const std::vector<PropType>& types, float spacing,
+void Vegetation::addShowcase(double x, double z, const std::vector<uint32_t>& models, float spacing,
                              float clearRadius) {
-    showcases_.push_back({x, z, types, spacing, clearRadius});
+    showcases_.push_back({x, z, models, spacing, clearRadius});
 }
 
 void Vegetation::collide(double& wx, double& wz, float radius) {

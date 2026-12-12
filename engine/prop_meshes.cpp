@@ -23,6 +23,54 @@ namespace {
 struct RGB { float r, g, b; };  // sRGB 0..1; 0.73 = the texture's own brightness
 
 constexpr uint32_t kGlow = 0x80;  // OR-ed into a part's texture layer: lit from within
+// Set on far-away meshes: the shader stretches them by the instance's model (height, width).
+constexpr uint32_t kScaledByInstance = 0x40;
+
+// The model being built. Each species has three models: 0 is the base design, 1 is taller and
+// slimmer, 2 shorter and wider; 1 and 2 also lean and twist, shuffle their random layout
+// (different seeds), move their leaf clumps about and grow a few more or fewer branches.
+struct Variant {
+    int v = 0;
+    uint32_t seed = 0;     // added to every random seed
+    float h = 1, w = 1;    // height and width scale
+    Vec3 lean;             // sideways offset at the top, metres
+    float twist = 0;       // radians of turn from foot to top
+    float jitter = 0;      // how far leaf clumps wander, as a share of their size
+    float top = 10;        // the species' height, metres
+    bool farShared = false;  // far-away mesh shared by all models (see buildPropMeshes)
+};
+Variant g;
+
+void setVariant(int v, float height, uint32_t type) {
+    g = Variant{};
+    g.v = v;
+    g.top = height;
+    if (v == 0) return;
+    float a = hash01((int)type, v, 77u) * 2 * kPi;
+    g.seed = 7919u * (uint32_t)v + 101u * type;
+    g.h = kVariantHeight[v];
+    g.w = kVariantWidth[v];
+    g.lean = Vec3{std::cos(a), 0, std::sin(a)} * (height * (v == 1 ? 0.07f : 0.09f));
+    g.twist = v == 1 ? 0.5f : -0.6f;
+    g.jitter = 0.42f;
+}
+
+float rnd(int a, int b, uint32_t seed) { return hash01(a, b, seed + g.seed); }
+
+// More or fewer of a repeated part (fronds, roots, poles...) depending on the model.
+int vn(int n) {
+    if (n < 4 || g.v == 0) return n;
+    return std::max(1, n + (int)std::lround(n * 0.25f) * (g.v == 1 ? -1 : 1));
+}
+
+// Bends a point of the base design into the current model.
+Vec3 warp(Vec3 p) {
+    if (g.v == 0) return p;
+    float t = std::clamp(p.y / g.top, 0.0f, 1.2f);
+    float tw = g.twist * t, c = std::cos(tw), sn = std::sin(tw);
+    Vec3 q{(c * p.x - sn * p.z) * g.w, p.y * g.h, (sn * p.x + c * p.z) * g.w};
+    return q + g.lean * std::pow(t, 1.5f);
+}
 
 // Collects triangles for one part of a mesh, then computes normals and appends them.
 class Part {
@@ -40,7 +88,10 @@ public:
     }
     // smooth: average normals of corners at the same position. radialCenter: if set,
     // bend normals away from that point (soft, rounded lighting for foliage).
-    void emit(PropMesh& m, bool smooth, const Vec3* radialCenter = nullptr, float radialMix = 0.6f) const {
+    void emit(PropMesh& m, bool smooth, const Vec3* radialCenterIn = nullptr, float radialMix = 0.6f) {
+        for (Vec3& p : p_) p = warp(p);
+        Vec3 rc = radialCenterIn ? warp(*radialCenterIn) : Vec3{};
+        const Vec3* radialCenter = radialCenterIn ? &rc : nullptr;
         std::vector<Vec3> fn(p_.size());
         for (size_t i = 0; i < p_.size(); i += 3) {
             Vec3 n = normalize(cross(p_[i + 1] - p_[i], p_[i + 2] - p_[i]));
@@ -75,7 +126,7 @@ public:
                 v.color[0] = (uint8_t)std::lround(std::clamp(color_.r, 0.0f, 1.0f) * 255);
                 v.color[1] = (uint8_t)std::lround(std::clamp(color_.g, 0.0f, 1.0f) * 255);
                 v.color[2] = (uint8_t)std::lround(std::clamp(color_.b, 0.0f, 1.0f) * 255);
-                v.color[3] = (uint8_t)layer_;
+                v.color[3] = (uint8_t)(layer_ | (g.farShared ? kScaledByInstance : 0u));
                 m.indices.push_back((uint16_t)m.vertices.size());
                 m.vertices.push_back(v);
             }
@@ -121,8 +172,14 @@ void addLimb(Part& part, int sides, Vec3 a, Vec3 b, float ra, float rb, float ao
 }
 
 // A trunk that follows a bent path through several points, radius tapering along it.
-void addPath(Part& part, int sides, const std::vector<Vec3>& pts, float r0, float r1, float ao0 = 0.55f,
+void addPath(Part& part, int sides, const std::vector<Vec3>& ptsIn, float r0, float r1, float ao0 = 0.55f,
              float ao1 = 0.9f) {
+    std::vector<Vec3> pts = ptsIn;
+    if (g.v != 0)  // inner bends move about
+        for (size_t i = 1; i + 1 < pts.size(); ++i) {
+            float seg = length(pts[i] - pts[i - 1]) * 0.12f;
+            pts[i] += Vec3{(rnd((int)i, 11, 31u) - 0.5f) * 2 * seg, 0, (rnd((int)i, 12, 31u) - 0.5f) * 2 * seg};
+        }
     float total = 0;
     for (size_t i = 1; i < pts.size(); ++i) total += length(pts[i] - pts[i - 1]);
     float run = 0;
@@ -142,9 +199,9 @@ void addTier(Part& part, int sides, float yBase, float height, float radius, flo
     Vec3 under = Vec3{0, yBase + height * 0.18f, 0} + offset;
     std::vector<Vec3> ring(sides);
     for (int i = 0; i < sides; ++i) {
-        float a = (i + 0.5f * hash01(i, 0, seed)) * 2 * kPi / sides;
-        float r = radius * (0.82f + 0.36f * hash01(i, 1, seed));
-        ring[i] = Vec3{std::cos(a) * r, yBase - droop * (0.7f + 0.6f * hash01(i, 2, seed)), std::sin(a) * r} + offset;
+        float a = (i + 0.5f * rnd(i, 0, seed)) * 2 * kPi / sides;
+        float r = radius * (0.82f + 0.36f * rnd(i, 1, seed));
+        ring[i] = Vec3{std::cos(a) * r, yBase - droop * (0.7f + 0.6f * rnd(i, 2, seed)), std::sin(a) * r} + offset;
     }
     for (int i = 0; i < sides; ++i) {
         const Vec3& a = ring[i];
@@ -160,9 +217,9 @@ void addSnowCap(Part& snow, int sides, float yBase, float height, float radius, 
     std::vector<Vec3> ring(sides);
     for (int i = 0; i < sides; ++i) {
         // Same jitter as the tier below, so the snow follows its ragged edge.
-        float a = (i + 0.5f * hash01(i, 0, seed)) * 2 * kPi / sides;
-        float r = radius * (0.82f + 0.36f * hash01(i, 1, seed));
-        float ringY = yBase - droop * (0.7f + 0.6f * hash01(i, 2, seed));
+        float a = (i + 0.5f * rnd(i, 0, seed)) * 2 * kPi / sides;
+        float r = radius * (0.82f + 0.36f * rnd(i, 1, seed));
+        float ringY = yBase - droop * (0.7f + 0.6f * rnd(i, 2, seed));
         float y = yBase + height * 0.3f;
         float f = (y - ringY) / (yBase + height - ringY);
         r *= (1.0f - f) * 1.12f;
@@ -204,7 +261,7 @@ void addBlob(Part& part, int subdiv, Vec3 center, Vec3 radius, float lump, uint3
     std::vector<Vec3> p(v.size());
     std::vector<float> ao(v.size());
     for (size_t i = 0; i < v.size(); ++i) {
-        float k = 1.0f + lump * (valueNoise(v[i].x * 2.3f + 5, v[i].z * 2.3f + v[i].y * 1.7f, seed) - 0.5f) * 2;
+        float k = 1.0f + lump * (valueNoise(v[i].x * 2.3f + 5, v[i].z * 2.3f + v[i].y * 1.7f, seed + g.seed) - 0.5f) * 2;
         p[i] = center + Vec3{v[i].x * radius.x * k, v[i].y * radius.y * k, v[i].z * radius.z * k};
         ao[i] = lerpf(aoBottom, aoTop, v[i].y * 0.5f + 0.5f);
     }
@@ -214,8 +271,26 @@ void addBlob(Part& part, int subdiv, Vec3 center, Vec3 radius, float lump, uint3
 // A crown made of several leaf blobs. LOD 0: every blob, finely; LOD 1: every blob, coarsely;
 // LOD 2: one coarse blob covering them all.
 struct Blob { Vec3 c, r; };
-void addCrown(Part& part, int lod, const std::vector<Blob>& blobs, float lump, uint32_t seed,
+void addCrown(Part& part, int lod, const std::vector<Blob>& base, float lump, uint32_t seed,
               float aoBottom = 0.35f, float aoTop = 1.0f) {
+    // Other models: clumps wander and change size; model 1 loses its last clump, model 2
+    // grows an extra one between two others.
+    std::vector<Blob> blobs = base;
+    if (g.v != 0) {
+        for (size_t i = 0; i < blobs.size(); ++i) {
+            Blob& b = blobs[i];
+            float j = g.jitter;
+            b.c += Vec3{(rnd((int)i, 1, seed) - 0.5f) * 2 * j * b.r.x, (rnd((int)i, 2, seed) - 0.5f) * j * b.r.y,
+                        (rnd((int)i, 3, seed) - 0.5f) * 2 * j * b.r.z};
+            b.r = b.r * (0.82f + 0.36f * rnd((int)i, 4, seed));
+        }
+        if (g.v == 1 && blobs.size() > 3) blobs.pop_back();
+        if (g.v == 2 && blobs.size() >= 2) {
+            size_t a = (size_t)(rnd(5, 0, seed) * blobs.size()) % blobs.size(), b = (a + 1) % blobs.size();
+            Blob n{(blobs[a].c + blobs[b].c) * 0.5f + Vec3{0, blobs[a].r.y * 0.4f, 0}, (blobs[a].r + blobs[b].r) * 0.42f};
+            blobs.push_back(n);
+        }
+    }
     if (lod < 2) {
         for (size_t i = 0; i < blobs.size(); ++i)
             addBlob(part, lod == 0 ? 1 : 0, blobs[i].c, blobs[i].r, lump, seed + (uint32_t)i, aoBottom, aoTop);
@@ -297,7 +372,7 @@ void addCap(Part& top, Part& gills, int sides, Vec3 c, float radius, float heigh
         std::vector<Vec3> ring(sides);
         for (int i = 0; i < sides; ++i) {
             float a = i * 2 * kPi / sides;
-            float rr = radius * std::sin(t * kPi * 0.5f) * (0.92f + 0.16f * hash01(i, r, seed));
+            float rr = radius * std::sin(t * kPi * 0.5f) * (0.92f + 0.16f * rnd(i, r, seed));
             float y = height * std::cos(t * kPi * 0.5f) - (r == rings ? height * rim : 0.0f);
             ring[i] = c + Vec3{std::cos(a) * rr, y, std::sin(a) * rr};
         }
@@ -377,7 +452,9 @@ struct ConiferSpec {
 void buildConifer(PropMesh& m, int lod, const ConiferSpec& c) {
     Part bark(c.bark, kTexBark), needles(c.needles, kTexFoliage), snow(kSnowColor, kTexSnow);
     Vec3 crown{0, c.height * 0.5f, 0};
-    int tiers = lod == 0 ? c.tiers : lod == 1 ? std::max(2, c.tiers / 2) : 1;
+    int base = c.tiers + (g.v == 1 ? 1 : g.v == 2 ? -1 : 0);
+    int tiers = lod == 0 ? base : lod == 1 ? std::max(2, base / 2) : 1;
+    float droopK = g.v == 1 ? 0.7f : g.v == 2 ? 1.4f : 1.0f;
     int sides = sidesFor(lod, 9, 6, 5);
     if (lod < 2) addTrunk(bark, lod == 0 ? 6 : 4, -1.0f, c.height * (lod == 0 ? 0.95f : 0.5f), c.trunkR, c.trunkR * 0.2f);
     if (lod == 2) {
@@ -392,8 +469,8 @@ void buildConifer(PropMesh& m, int lod, const ConiferSpec& c) {
             float y = c.baseY + i * step;
             float h = step * (lod == 0 ? c.fill : std::max(1.6f, c.fill)) * (1 - t * 0.25f);
             float r = lerpf(c.radius, c.topRadius, t);
-            addTier(needles, sides, y, h, r, c.droop * (1 - t * 0.5f), c.seed + i, 0.45f + 0.4f * t);
-            if (c.snow) addSnowCap(snow, sides, y, h, r, c.droop * (1 - t * 0.5f), c.seed + i);
+            addTier(needles, sides, y, h, r, droopK * c.droop * (1 - t * 0.5f), c.seed + i, 0.45f + 0.4f * t);
+            if (c.snow) addSnowCap(snow, sides, y, h, r, droopK * c.droop * (1 - t * 0.5f), c.seed + i);
         }
     }
     bark.emit(m, true);
@@ -447,13 +524,13 @@ void buildPalm(PropMesh& m, int lod, RGB trunkC, RGB frondC, RGB fruitC, float h
         for (int k = 0; k < 4; ++k)
             addFrond(leaves, top, k * kPi * 0.5f + 0.4f, 0.3f, frondLen, frondLen * 0.18f, 0.9f, 1);
     } else {
-        int n = lod == 0 ? fronds : std::max(5, fronds / 2 + 1);
+        int n = vn(lod == 0 ? fronds : std::max(5, fronds / 2 + 1));
         int fs = lod == 0 ? 5 : 2;
         for (int k = 0; k < n; ++k) {
-            float yaw = k * 2 * kPi / n + 0.3f * hash01(k, 1, seed);
-            float rise = 0.15f + 0.5f * hash01(k, 2, seed);
-            addFrond(leaves, top, yaw, rise, frondLen * (0.85f + 0.3f * hash01(k, 3, seed)), frondLen * 0.16f,
-                     0.9f + 0.4f * hash01(k, 4, seed), fs);
+            float yaw = k * 2 * kPi / n + 0.3f * rnd(k, 1, seed);
+            float rise = 0.15f + 0.5f * rnd(k, 2, seed);
+            addFrond(leaves, top, yaw, rise, frondLen * (0.85f + 0.3f * rnd(k, 3, seed)), frondLen * 0.16f,
+                     0.9f + 0.4f * rnd(k, 4, seed), fs);
         }
         if (lod == 0)
             for (int k = 0; k < 3; ++k) {
@@ -593,7 +670,7 @@ void buildElder(PropMesh& m, int lod) {
     int sides = sidesFor(lod, 9, 6, 4);
     addPath(bark, sides, {{0, -1.5f, 0}, {0.3f, 6, 0.2f}, {0.6f, 14, 0}, {0.4f, 20, 0.3f}}, 2.1f, 0.9f);
     if (lod < 2) {
-        int roots = lod == 0 ? 6 : 4;
+        int roots = vn(lod == 0 ? 6 : 4);
         for (int k = 0; k < roots; ++k) {
             float a = k * 2 * kPi / roots + 0.2f;
             addLimb(bark, 3, Vec3{std::cos(a) * 3.6f, -0.8f, std::sin(a) * 3.6f}, Vec3{0, 4.5f, 0}, 0.55f, 0.3f);
@@ -650,7 +727,7 @@ void buildHawthorn(PropMesh& m, int lod) {
     if (lod == 0)  // flowers dotted over the crown's surface
         for (size_t c = 0; c < crown.size(); ++c)
             for (int k = 0; k < 7; ++k) {
-                float a = hash01(k, (int)c, 1901u) * 2 * kPi, up = 0.15f + 1.1f * hash01(k, (int)c + 9, 1901u);
+                float a = rnd(k, (int)c, 1901u) * 2 * kPi, up = 0.15f + 1.1f * rnd(k, (int)c + 9, 1901u);
                 Vec3 d{std::cos(a) * std::cos(up), std::sin(up), std::sin(a) * std::cos(up)};
                 Vec3 p = crown[c].c + Vec3{d.x * crown[c].r.x, d.y * crown[c].r.y, d.z * crown[c].r.z} * 1.02f;
                 addBlob(flowers, 0, p, {0.22f, 0.16f, 0.22f}, 0.3f, 1902u + k, 0.8f, 1.0f);
@@ -746,12 +823,12 @@ void buildIcebloom(PropMesh& m, int lod) {
     int sides = sidesFor(lod, 6, 4, 3);
     addPath(bark, sides, {{0, -1, 0}, {0.5f, 2.5f, 0.2f}, {-0.3f, 5.0f, -0.1f}, {0.2f, 7.0f, 0.1f}}, 0.38f, 0.12f);
     Vec3 hub{0.2f, 7.0f, 0.1f};
-    int n = lod == 0 ? 16 : lod == 1 ? 7 : 4;
+    int n = vn(lod == 0 ? 16 : lod == 1 ? 7 : 4);
     for (int k = 0; k < n; ++k) {
         float yaw = k * 2.39996f;
-        float up = 0.55f + 0.85f * hash01(k, 1, 2600u);
-        float len = 3.0f + 3.2f * hash01(k, 2, 2600u);
-        Vec3 base = hub + Vec3{0, -0.6f + 1.2f * hash01(k, 3, 2600u), 0};
+        float up = 0.55f + 0.85f * rnd(k, 1, 2600u);
+        float len = 3.0f + 3.2f * rnd(k, 2, 2600u);
+        Vec3 base = hub + Vec3{0, -0.6f + 1.2f * rnd(k, 3, 2600u), 0};
         addCrystal(ice, base, dirFromYaw(yaw, up), len, lod == 2 ? 0.7f : 0.42f);
     }
     bark.emit(m, true);
@@ -842,8 +919,8 @@ void buildRowan(PropMesh& m, int lod) {
     addCrown(leaves, lod, crown, 0.5f, 3100u);
     if (lod == 0)
         for (int k = 0; k < 7; ++k) {
-            float a = k * 0.9f, r = 1.7f + 0.5f * hash01(k, 0, 3101u);
-            addBlob(berries, 0, {std::cos(a) * r, 6.2f + 1.4f * hash01(k, 1, 3101u), std::sin(a) * r},
+            float a = k * 0.9f, r = 1.7f + 0.5f * rnd(k, 0, 3101u);
+            addBlob(berries, 0, {std::cos(a) * r, 6.2f + 1.4f * rnd(k, 1, 3101u), std::sin(a) * r},
                     {0.32f, 0.26f, 0.32f}, 0.5f, 3102u + k, 0.6f, 1.0f);
         }
     else if (lod == 1)
@@ -902,7 +979,7 @@ void buildSpikecrown(PropMesh& m, int lod) {
     int sides = sidesFor(lod, 6, 4, 3);
     addPath(bark, sides, {{0, -0.5f, 0}, {0.1f, 2.6f, 0}, {0.2f, 3.6f, 0.1f}}, 0.4f, 0.28f);
     const Vec3 tips[4] = {{1.8f, 5.6f, 0.5f}, {-1.6f, 6.2f, -0.4f}, {0.3f, 6.8f, -1.4f}, {-0.2f, 5.0f, 1.6f}};
-    int branches = lod == 2 ? 2 : 4;
+    int branches = lod == 2 ? 2 : g.v == 1 ? 3 : 4;
     for (int k = 0; k < branches; ++k) {
         Vec3 elbow = Vec3{0.2f, 3.6f, 0.1f} + (tips[k] - Vec3{0.2f, 3.6f, 0.1f}) * 0.5f + Vec3{0, 0.3f, 0};
         if (lod == 2) addLimb(bark, 3, {0.2f, 3.4f, 0.1f}, tips[k], 0.24f, 0.18f);
@@ -932,10 +1009,10 @@ void buildJugtree(PropMesh& m, int lod) {
     addLimb(bark, sides, {0, 1.5f, 0}, {0, 4.5f, 0}, 2.0f, 1.6f, 0.75f, 0.85f);
     addLimb(bark, sides, {0, 4.5f, 0}, {0, 7.0f, 0}, 1.6f, 0.6f, 0.85f, 0.9f);
     std::vector<Blob> crown;
-    int n = lod == 0 ? 6 : lod == 1 ? 4 : 0;
+    int n = vn(lod == 0 ? 6 : lod == 1 ? 4 : 0);
     for (int k = 0; k < n; ++k) {
         float a = k * 2 * kPi / n;
-        Vec3 tip{std::cos(a) * 3.0f, 8.4f + 0.6f * hash01(k, 0, 3500u), std::sin(a) * 3.0f};
+        Vec3 tip{std::cos(a) * 3.0f, 8.4f + 0.6f * rnd(k, 0, 3500u), std::sin(a) * 3.0f};
         addLimb(bark, 4, {0, 6.6f, 0}, tip, 0.32f, 0.14f);
         crown.push_back({tip + Vec3{0, 0.4f, 0}, {1.5f, 0.9f, 1.5f}});
     }
@@ -987,9 +1064,9 @@ void addHangingMoss(Part& moss, int lod, const std::vector<Blob>& over, int perB
     int n = lod == 0 ? perBlob : std::max(1, perBlob / 3);
     for (size_t b = 0; b < over.size(); ++b)
         for (int k = 0; k < n; ++k) {
-            float a = hash01(k, (int)b, seed) * 2 * kPi, rr = 0.5f + 0.45f * hash01(k, (int)b + 50, seed);
+            float a = rnd(k, (int)b, seed) * 2 * kPi, rr = 0.5f + 0.45f * rnd(k, (int)b + 50, seed);
             Vec3 top = over[b].c + Vec3{std::cos(a) * over[b].r.x * rr, -over[b].r.y * 0.6f, std::sin(a) * over[b].r.z * rr};
-            float len = 1.4f + 2.2f * hash01(k, (int)b + 90, seed);
+            float len = 1.4f + 2.2f * rnd(k, (int)b + 90, seed);
             addStrand(moss, top, len, lod == 0 ? 0.35f : 0.7f, a, 0.15f);
         }
 }
@@ -1003,8 +1080,8 @@ void buildCypress(PropMesh& m, int lod) {
     addLimb(bark, sides, {0, 2.2f, 0}, {0.2f, 15.5f, 0.1f}, 0.55f, 0.2f, 0.8f, 0.9f);
     if (lod == 0)
         for (int k = 0; k < 6; ++k) {
-            float a = k * 1.1f + 0.3f, r = 2.4f + 1.4f * hash01(k, 0, 3800u);
-            addLimb(bark, 4, {std::cos(a) * r, -0.4f, std::sin(a) * r}, {std::cos(a) * r, 0.5f + 0.4f * hash01(k, 1, 3800u), std::sin(a) * r},
+            float a = k * 1.1f + 0.3f, r = 2.4f + 1.4f * rnd(k, 0, 3800u);
+            addLimb(bark, 4, {std::cos(a) * r, -0.4f, std::sin(a) * r}, {std::cos(a) * r, 0.5f + 0.4f * rnd(k, 1, 3800u), std::sin(a) * r},
                     0.2f, 0.06f);
         }
     std::vector<Blob> crown = {{{0.2f, 15.2f, 0.1f}, {3.4f, 1.6f, 3.4f}}, {{1.6f, 12.6f, 0.6f}, {2.4f, 1.3f, 2.2f}},
@@ -1033,11 +1110,11 @@ void buildWillow(PropMesh& m, int lod) {
                                {{-2.8f, 8.2f, -0.6f}, {2.6f, 1.8f, 2.6f}}};
     addCrown(leaves, lod, crown, 0.35f, 3900u);
     if (lod < 2) {
-        int n = lod == 0 ? 44 : 14;
+        int n = vn(lod == 0 ? 44 : 14);
         for (int k = 0; k < n; ++k) {
-            float a = k * 2.39996f, rr = 3.0f + 2.0f * hash01(k, 0, 3901u);
-            Vec3 top{0.2f + std::cos(a) * rr, 8.4f - 0.4f * rr + 0.6f * hash01(k, 1, 3901u), std::sin(a) * rr};
-            float len = 4.0f + 2.2f * hash01(k, 2, 3901u);
+            float a = k * 2.39996f, rr = 3.0f + 2.0f * rnd(k, 0, 3901u);
+            Vec3 top{0.2f + std::cos(a) * rr, 8.4f - 0.4f * rr + 0.6f * rnd(k, 1, 3901u), std::sin(a) * rr};
+            float len = 4.0f + 2.2f * rnd(k, 2, 3901u);
             addStrand(strands, top, len, lod == 0 ? 0.55f : 1.3f, a + kPi * 0.5f, 0.25f);
         }
     } else {
@@ -1055,12 +1132,12 @@ void buildMangrove(PropMesh& m, int lod) {
     Part bark({0.46f, 0.40f, 0.33f}, kTexBark), leaves({0.22f, 0.34f, 0.16f}, kTexFoliage);
     int sides = sidesFor(lod, 6, 4, 3);
     addPath(bark, sides, {{0, 1.8f, 0}, {0.2f, 4.5f, 0.1f}, {0.1f, 6.5f, 0}}, 0.36f, 0.2f);
-    int roots = lod == 0 ? 8 : lod == 1 ? 5 : 3;
+    int roots = vn(lod == 0 ? 8 : lod == 1 ? 5 : 3);
     for (int k = 0; k < roots; ++k) {
-        float a = k * 2 * kPi / roots + 0.3f * hash01(k, 0, 4000u);
-        float r = 2.0f + 1.0f * hash01(k, 1, 4000u);
+        float a = k * 2 * kPi / roots + 0.3f * rnd(k, 0, 4000u);
+        float r = 2.0f + 1.0f * rnd(k, 1, 4000u);
         Vec3 out{std::cos(a), 0, std::sin(a)};
-        Vec3 start = Vec3{0, 2.6f + 0.8f * hash01(k, 2, 4000u), 0};
+        Vec3 start = Vec3{0, 2.6f + 0.8f * rnd(k, 2, 4000u), 0};
         Vec3 knee = out * (r * 0.6f) + Vec3{0, 2.4f, 0};
         Vec3 foot = out * r + Vec3{0, -0.8f, 0};
         if (lod == 2) addLimb(bark, 3, start, foot, 0.14f, 0.12f);
@@ -1160,12 +1237,12 @@ void buildBanyan(PropMesh& m, int lod) {
     addCrown(leaves, lod, crown, 0.35f, 4400u);
     if (lod < 2) {
         for (int k = 1; k < 5; ++k) addLimb(bark, lod == 0 ? 5 : 3, {0, 7.5f, 0}, crown[k].c - Vec3{0, 1.0f, 0}, 0.5f, 0.25f);
-        int n = lod == 0 ? 14 : 6;
+        int n = vn(lod == 0 ? 14 : 6);
         for (int k = 0; k < n; ++k) {
-            float a = k * 2.39996f, r = 3.0f + 5.0f * hash01(k, 0, 4401u);
+            float a = k * 2.39996f, r = 3.0f + 5.0f * rnd(k, 0, 4401u);
             Vec3 top{std::cos(a) * r, 9.0f - r * 0.12f, std::sin(a) * r};
-            addLimb(bark, lod == 0 ? 4 : 3, top, top + Vec3{0.1f, -top.y - 1.0f, 0.05f}, 0.12f + 0.1f * hash01(k, 1, 4401u),
-                    0.18f + 0.12f * hash01(k, 1, 4401u), 0.5f, 0.5f);
+            addLimb(bark, lod == 0 ? 4 : 3, top, top + Vec3{0.1f, -top.y - 1.0f, 0.05f}, 0.12f + 0.1f * rnd(k, 1, 4401u),
+                    0.18f + 0.12f * rnd(k, 1, 4401u), 0.5f, 0.5f);
         }
     }
     Vec3 mid{0, 9, 0};
@@ -1178,10 +1255,10 @@ void buildFern(PropMesh& m, int lod) {
     Part bark({0.30f, 0.24f, 0.18f}, kTexBark), fronds({0.30f, 0.50f, 0.18f}, kTexFoliage, lod < 2);
     addPath(bark, sidesFor(lod, 6, 4, 3), {{0, -0.5f, 0}, {0.2f, 2.5f, 0.1f}, {0.1f, 5.0f, 0}}, 0.3f, 0.22f);
     Vec3 top{0.1f, 5.0f, 0};
-    int n = lod == 0 ? 12 : lod == 1 ? 6 : 4;
+    int n = vn(lod == 0 ? 12 : lod == 1 ? 6 : 4);
     for (int k = 0; k < n; ++k) {
-        float yaw = k * 2 * kPi / n + 0.25f * hash01(k, 0, 4500u);
-        addFrond(fronds, top, yaw, 0.6f + 0.4f * hash01(k, 1, 4500u), 3.6f, 0.75f, 1.2f, lod == 0 ? 5 : lod == 1 ? 3 : 1);
+        float yaw = k * 2 * kPi / n + 0.25f * rnd(k, 0, 4500u);
+        addFrond(fronds, top, yaw, 0.6f + 0.4f * rnd(k, 1, 4500u), 3.6f, 0.75f, 1.2f, lod == 0 ? 5 : lod == 1 ? 3 : 1);
     }
     bark.emit(m, true);
     fronds.emit(m, false);
@@ -1190,11 +1267,11 @@ void buildFern(PropMesh& m, int lod) {
 void buildBamboo(PropMesh& m, int lod) {
     // A clump of tall, slender green poles with tufts of leaves near the top.
     Part poles({0.56f, 0.66f, 0.32f}, kTexFungus), leaves({0.36f, 0.52f, 0.20f}, kTexFoliage);
-    int n = lod == 0 ? 11 : lod == 1 ? 6 : 3;
+    int n = vn(lod == 0 ? 11 : lod == 1 ? 6 : 3);
     for (int k = 0; k < n; ++k) {
-        float a = k * 2.39996f, r = 0.3f + 1.1f * hash01(k, 0, 4600u);
+        float a = k * 2.39996f, r = 0.3f + 1.1f * rnd(k, 0, 4600u);
         Vec3 base{std::cos(a) * r, -0.5f, std::sin(a) * r};
-        float h = 10.0f + 6.0f * hash01(k, 1, 4600u);
+        float h = 10.0f + 6.0f * rnd(k, 1, 4600u);
         Vec3 top = base + Vec3{std::cos(a) * h * 0.12f, h, std::sin(a) * h * 0.12f};
         if (lod == 2) {
             addLimb(poles, 3, base, top, 0.12f, 0.08f);
@@ -1255,12 +1332,12 @@ void buildShelfTower(PropMesh& m, int lod) {
         under({0.62f, 0.55f, 0.44f}, kTexFungus);
     int sides = sidesFor(lod, 8, 6, 4);
     addPath(stalk, sides, {{0, -1, 0}, {0.3f, 5, 0.1f}, {0.1f, 11, 0.2f}}, 1.1f, 0.7f);
-    int n = lod == 0 ? 10 : lod == 1 ? 5 : 3;
+    int n = vn(lod == 0 ? 10 : lod == 1 ? 5 : 3);
     for (int k = 0; k < n; ++k) {
         float t = (k + 0.5f) / n;
         float yaw = k * 2.2f;
         float y = 1.5f + 9.5f * t;
-        float r = lerpf(3.0f, 1.6f, t) * (0.8f + 0.4f * hash01(k, 0, 4800u));
+        float r = lerpf(3.0f, 1.6f, t) * (0.8f + 0.4f * rnd(k, 0, 4800u));
         Vec3 at = Vec3{0.2f, y, 0.15f} + dirFromYaw(yaw) * 0.7f;
         addShelf(top, under, lod == 0 ? 7 : 4, at, yaw, r, 0.4f);
     }
@@ -1321,16 +1398,16 @@ void buildGlowcap(PropMesh& m, int lod) {
     // A bunch of thin curving stalks of different heights, each topped with a glowing cap.
     Part stalk({0.70f, 0.74f, 0.66f}, kTexFungus), cap({0.45f, 0.85f, 0.75f}, kTexFungus | kGlow),
         gills({0.40f, 0.70f, 0.62f}, kTexFungus | kGlow);
-    int n = lod == 0 ? 9 : lod == 1 ? 5 : 3;
+    int n = vn(lod == 0 ? 9 : lod == 1 ? 5 : 3);
     for (int k = 0; k < n; ++k) {
-        float a = k * 2.39996f, r = 0.4f + 1.8f * hash01(k, 0, 5200u);
-        float h = 2.5f + 5.0f * hash01(k, 1, 5200u) * (1.0f - r * 0.2f);
+        float a = k * 2.39996f, r = 0.4f + 1.8f * rnd(k, 0, 5200u);
+        float h = 2.5f + 5.0f * rnd(k, 1, 5200u) * (1.0f - r * 0.2f);
         Vec3 base{std::cos(a) * r, -0.4f, std::sin(a) * r};
         Vec3 mid = base + Vec3{std::cos(a) * 0.4f, h * 0.55f, std::sin(a) * 0.4f};
         Vec3 top = base + Vec3{std::cos(a) * 0.9f, h, std::sin(a) * 0.9f};
         if (lod == 2) addLimb(stalk, 3, base, top, 0.16f, 0.1f);
         else addPath(stalk, lod == 0 ? 5 : 3, {base, mid, top}, 0.18f, 0.1f);
-        float cr = 0.6f + 0.5f * hash01(k, 2, 5200u);
+        float cr = 0.6f + 0.5f * rnd(k, 2, 5200u);
         addCap(cap, gills, sidesFor(lod, 8, 6, 5), top - Vec3{0, cr * 0.3f, 0}, cr, cr * 0.7f, 5210u + k);
     }
     stalk.emit(m, true);
@@ -1400,13 +1477,25 @@ const Entry kEntries[kPropTypeCount] = {
 
 const PropInfo& propInfo(uint32_t t) { return kEntries[t < kPropTypeCount ? t : 0].info; }
 
-void buildPropMeshes(PropMesh meshes[kPropTypeCount][kPropLods]) {
+void buildPropMeshes(PropMesh meshes[kPropModelCount][kPropLods]) {
     for (uint32_t t = 0; t < kPropTypeCount; ++t)
-        for (int lod = 0; lod < kPropLods; ++lod) {
-            meshes[t][lod] = {};
-            // Small props have only two levels; their far level is reused.
-            kEntries[t].build(meshes[t][lod], kEntries[t].info.small ? std::min(lod, 1) : lod);
-        }
+        for (uint32_t v = 0; v < kPropVariants; ++v)
+            for (int lod = 0; lod < kPropLods; ++lod) {
+                bool small = kEntries[t].info.small;
+                PropMesh& m = meshes[propModel(t, v)][lod];
+                m = {};
+                if (lod >= sharedPropLod(small)) {
+                    // Far away the three models share one mesh, stretched per instance in the
+                    // shader, so a whole far cell draws each species in one call.
+                    setVariant(0, kEntries[t].info.height, t);
+                    g.farShared = true;
+                } else {
+                    setVariant((int)v, kEntries[t].info.height, t);
+                }
+                // Small props have only two levels; their far level is reused.
+                kEntries[t].build(m, small ? std::min(lod, 1) : lod);
+            }
+    g = Variant{};
 }
 
 }  // namespace rpg

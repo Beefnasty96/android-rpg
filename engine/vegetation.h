@@ -93,11 +93,29 @@ struct PropInfo {
 const PropInfo& propInfo(uint32_t t);
 // Small props get two detail levels and are drawn per cell, not per sub-block, when far.
 inline bool isSmallProp(uint32_t t) { return propInfo(t).small; }
+// Every prop type comes in three models (variants) that differ in shape, size, lean and branch
+// layout, so neighbouring trees of one species don't look alike. A "model" is type * 3 + variant;
+// cells sort their instances by model and the renderer draws one mesh per model.
+constexpr uint32_t kPropVariants = 3;
+constexpr uint32_t kPropModelCount = kPropTypeCount * kPropVariants;
+inline uint32_t propModel(uint32_t type, uint32_t variant) { return type * kPropVariants + variant; }
+inline uint32_t propTypeOfModel(uint32_t model) { return model / kPropVariants; }
+// Model 1 is taller and slimmer, model 2 shorter and wider.
+constexpr float kVariantHeight[kPropVariants] = {1.0f, 1.2f, 0.84f};
+constexpr float kVariantWidth[kPropVariants] = {1.0f, 0.84f, 1.2f};
 // The farthest any prop is drawn.
 constexpr float kMaxPropDistance = 2000.0f;
 constexpr int kPropLods = 3;             // 0 = close-up detail ... 2 = far away
 constexpr int kPropSubBlocks = 4;        // each cell is split 4 x 4 for finer culling / LOD
 constexpr int kPropSubBlockCount = kPropSubBlocks * kPropSubBlocks;
+// A cell's instances are sorted by type, then sub-block, then model variant, so the three
+// models of a species in one sub-block (or in the whole cell) sit next to each other.
+inline uint32_t propBucket(uint32_t type, uint32_t subBlock, uint32_t variant) {
+    return (type * kPropSubBlockCount + subBlock) * kPropVariants + variant;
+}
+// The detail level from which a species' three models share one mesh (small props have two
+// levels, the rest three).
+inline int sharedPropLod(bool small) { return small ? 1 : kPropLods - 1; }
 
 struct PropVertex {
     float pos[3];
@@ -110,30 +128,30 @@ struct PropMesh {
     std::vector<uint16_t> indices;
 };
 
-// Builds the low-poly mesh library: meshes[type][lod].
-void buildPropMeshes(PropMesh meshes[kPropTypeCount][kPropLods]);
+// Builds the low-poly mesh library: meshes[model][lod].
+void buildPropMeshes(PropMesh meshes[kPropModelCount][kPropLods]);
 
 struct PropInstance {
     float pos[3];
     float rotation;     // radians around the vertical axis
     float scale;
     uint8_t tint[4];    // rgb colour multiplier (128 = 1.0) for leaves; a unused
-    uint8_t extra[4];   // x wind sway 0..255, y draw distance / 16 m, zw unused
+    uint8_t extra[4];   // x wind sway 0..255, y draw distance / 16 m, z model variant, w unused
 };
 static_assert(sizeof(PropInstance) == 28, "instance layout is shared with the shader");
 
 struct PropCell {
     int cx = 0, cz = 0;
-    // Sorted by type, then by sub-block. Range of (type t, sub-block b) is
-    // [ranges[t * kPropSubBlockCount + b], ranges[t * kPropSubBlockCount + b + 1]).
+    // Sorted by propBucket (type, sub-block, variant). Range of a bucket k is
+    // [ranges[k], ranges[k + 1]).
     std::vector<PropInstance> instances;  // positions relative to the cell corner (y absolute)
-    uint32_t ranges[kPropTypeCount * kPropSubBlockCount + 1] = {};
+    uint32_t ranges[kPropModelCount * kPropSubBlockCount + 1] = {};
     Vec3 boundsMin, boundsMax;  // relative to the cell corner
     std::vector<float> colliders;  // x, z, radius triples, cell-relative (trunks and big rocks)
     uint64_t lastUse = 0;
 
-    uint32_t typeBegin(uint32_t t) const { return ranges[t * kPropSubBlockCount]; }
-    uint32_t typeEnd(uint32_t t) const { return ranges[(t + 1) * kPropSubBlockCount]; }
+    uint32_t typeBegin(uint32_t t) const { return ranges[propBucket(t, 0, 0)]; }
+    uint32_t typeEnd(uint32_t t) const { return ranges[propBucket(t + 1, 0, 0)]; }
 };
 
 class Vegetation {
@@ -161,9 +179,9 @@ public:
     // Draw distance in meters per type.
     static float drawDistance(PropType t) { return propInfo(t).drawDistance; }
 
-    // Test views: plants the given props in a row centred on (x, z), facing south, and
-    // clears everything else within `clearRadius`. Call before the area's cells are made.
-    void addShowcase(double x, double z, const std::vector<PropType>& types, float spacing,
+    // Test views: plants the given models (propModel) in a row centred on (x, z), and clears
+    // everything else within `clearRadius`. Call before the area's cells are made.
+    void addShowcase(double x, double z, const std::vector<uint32_t>& models, float spacing,
                      float clearRadius);
 
 private:
@@ -176,7 +194,7 @@ private:
     uint32_t maxPerCell_ = 0;
     uint64_t useCounter_ = 0;
     std::unordered_map<int, PropCell> cache_;
-    struct Showcase { double x, z; std::vector<PropType> types; float spacing, clear; };
+    struct Showcase { double x, z; std::vector<uint32_t> models; float spacing, clear; };
     std::vector<Showcase> showcases_;
 };
 

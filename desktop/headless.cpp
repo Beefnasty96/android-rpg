@@ -123,23 +123,32 @@ int main(int argc, char** argv) {
     DVec3 desert = inRegion(0.56, 0.74, kRegionDesert, high);
     DVec3 jungle = inRegion(0.55, 0.89, kRegionJungle, flat);
 
-    // Species galleries: each biome's trees planted in a row on flat ground a few km from the
-    // biome shot above, natives first, then the three found everywhere. The camera stands
-    // south of the row looking north.
-    struct Gallery { const char* name; DVec3 at; };
+    // Species galleries: each biome's trees planted in rows on flat ground a few km from the
+    // biome shot above, three species per row, each species' three models side by side
+    // (gallery_<biome>_1, _2). The camera stands south of the row looking north.
+    struct Gallery { std::string name; DVec3 at; };
     std::vector<Gallery> galleries;
-    auto gallery = [&](const char* name, double fx, double fz, Region r, std::vector<PropType> natives) {
-        DVec3 at = inRegion(fx, fz, r, [&](double x, double z, float) {
-            float worst = 0, wet = 0;  // flattest dry stretch along the row and in front of it
-            for (int k = -4; k <= 4; ++k) {
-                worst = std::max(worst, T.slopeAt(x + k * 16.0, z));
-                for (double dz : {0.0, 30.0, 60.0})
-                    if (T.waterAt(x + k * 16.0, z + dz) > T.heightAt(x + k * 16.0, z + dz) - 0.5f) wet += 1;
-            }
-            return -6 * worst - wet - (T.roadEdgeDistance(x, z) < 120 ? 5.0f : 0.0f);
-        });
-        game.vegetation().addShowcase(at.x, at.z, natives, 13.0f, 160.0f);
-        galleries.push_back({name, at});
+    auto gallery = [&](const char* name, double fx, double fz, Region r, std::vector<PropType> species) {
+        for (size_t part = 0; part * 3 < species.size(); ++part) {
+            double ox = part * 600.0 / 840000.0;
+            DVec3 at = inRegion(fx + ox, fz, r, [&](double x, double z, float) {
+                float worst = 0, wet = 0;  // flattest dry stretch along the row and in front of it
+                for (int k = -4; k <= 4; ++k) {
+                    worst = std::max(worst, T.slopeAt(x + k * 14.0, z));
+                    for (double dz : {0.0, 30.0, 60.0})
+                        if (T.waterAt(x + k * 14.0, z + dz) > T.heightAt(x + k * 14.0, z + dz) - 0.5f) wet += 1;
+                }
+                float taken = 0;  // keep clear of other galleries
+                for (const Gallery& o : galleries)
+                    if (std::fabs(o.at.x - x) < 450 && std::fabs(o.at.z - z) < 450) taken = 50;
+                return -6 * worst - wet - taken - (T.roadEdgeDistance(x, z) < 120 ? 5.0f : 0.0f);
+            });
+            std::vector<uint32_t> models;
+            for (size_t k = part * 3; k < std::min(species.size(), part * 3 + 3); ++k)
+                for (uint32_t v = 0; v < kPropVariants; ++v) models.push_back(propModel(species[k], v));
+            game.vegetation().addShowcase(at.x, at.z, models, 12.0f, 160.0f);
+            galleries.push_back({std::string(name) + "_" + std::to_string(part + 1), at});
+        }
     };
     gallery("gallery_forest", 0.545, 0.30, kRegionForest, {kTreeFir, kTreeMaple, kTreeBirch, kTreeBeech, kTreeElm, kTreeElder});
     gallery("gallery_plains", 0.50, 0.505, kRegionPlains, {kTreePoplar, kTreeBlossom, kTreeHawthorn, kTreeChestnut, kTreeGoldAsh});
@@ -155,7 +164,7 @@ int main(int argc, char** argv) {
             {kTreeKapok, kTreeCoconutPalm, kTreeBanyan, kTreeFern, kTreeBamboo, kTreeFlameTree});
     gallery("gallery_mushroom", 0.595, 0.54, kRegionMushroom,
             {kTreeParasol, kTreeShelfTower, kTreePuffball, kTreeMorel, kTreeInkcap, kTreeGlowcap});
-    const float galleryBack = std::getenv("RPG_GALLERY_BACK") ? (float)std::atof(std::getenv("RPG_GALLERY_BACK")) : 44.0f;
+    const float galleryBack = std::getenv("RPG_GALLERY_BACK") ? (float)std::atof(std::getenv("RPG_GALLERY_BACK")) : 52.0f;
 
     // A dry spot about 150 m from inland water (a pond, lake or stream), and the yaw that faces it.
     auto inlandWater = [&](double x, double z) {
@@ -214,7 +223,7 @@ int main(int argc, char** argv) {
 
     // The spawn faces a settlement spot about 850 m along the road (version 3 packs).
     const DVec3 town{spawn.x + std::sin(sy) * 850.0, 0.0, spawn.z - std::cos(sy) * 850.0};
-    struct Shot { const char* name; DVec3 at; float yaw; float walk; float lift; float pitch; float flyAlt = 0; };
+    struct Shot { std::string name; DVec3 at; float yaw; float walk; float lift; float pitch; float flyAlt = 0; };
     std::vector<Shot> shots = {
         {"spawn", spawn, sy, 0.0f, 0.0f, -0.05f},
         {"road_down", spawn, sy, 0.0f, 0.0f, -0.45f},
