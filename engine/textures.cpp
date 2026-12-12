@@ -141,6 +141,31 @@ Px moss(float u, float v) {
     return px(c, tuft * 0.6f + n * 0.4f);
 }
 
+// Papery bark: pale, with short dark horizontal dashes and the odd dark patch.
+Px birch(float u, float v) {
+    float n = fbmTile(u, v, 8, 40u, 4);
+    float g = 0.62f + 0.12f * (n - 0.5f);
+    uint32_t id;
+    // Lenticels: cells stretched sideways (u wraps around the trunk, v runs up it).
+    float d = worleyTile(u, v * 3.0f, 14, 41u, &id);
+    float dash = smoothstepf(0.3f, 0.12f, d) * (hash01((int)(id & 0xffff), 2, 42u) > 0.45f ? 1.0f : 0.0f);
+    g *= 1.0f - 0.85f * dash;
+    float patch = smoothstepf(0.66f, 0.74f, fbmTile(u, v, 3, 43u, 4));  // darker scarred patches
+    g *= 1.0f - 0.6f * patch;
+    return px(grey(g), 1.0f - dash);
+}
+
+// Smooth fungal skin: soft mottling and fine speckles.
+Px fungus(float u, float v) {
+    float n = fbmTile(u, v, 4, 44u, 4);
+    float g = 0.48f + 0.14f * (n - 0.5f);
+    uint32_t id;
+    float d = worleyTile(u, v, 22, 45u, &id);
+    float spot = smoothstepf(0.25f, 0.1f, d) * (hash01((int)(id & 0xffff), 3, 46u) > 0.6f ? 1.0f : 0.0f);
+    g += 0.12f * spot;
+    return px(grey(g), n);
+}
+
 float toSrgb(float lin) { return std::pow(std::clamp(lin, 0.0f, 1.0f), 1.0f / 2.2f); }
 
 }  // namespace
@@ -161,7 +186,7 @@ size_t TextureArrayData::offset(uint32_t layer, uint32_t mip) const {
 
 TextureArrayData generateWorldTextures() {
     using Painter = Px (*)(float, float);
-    const Painter painters[kTexLayerCount] = {grass, forestFloor, dirt, rock, sand, snow, bark, foliage, mud, moss};
+    const Painter painters[kTexLayerCount] = {grass, forestFloor, dirt, rock, sand, snow, bark, foliage, mud, moss, birch, fungus};
 
     TextureArrayData out;
     out.size = kTexSize;

@@ -157,11 +157,11 @@ void Renderer::createTextures() {
 }
 
 void Renderer::createPropMeshes() {
-    PropMesh meshes[kPropTypeCount][kPropLods];
+    static PropMesh meshes[kPropModelCount][kPropLods];  // big: keep it off the stack
     buildPropMeshes(meshes);
     std::vector<PropVertex> verts;
     std::vector<uint16_t> idx;
-    for (int t = 0; t < (int)kPropTypeCount; ++t)
+    for (int t = 0; t < (int)kPropModelCount; ++t)
         for (int l = 0; l < kPropLods; ++l) {
             const PropMesh& m = meshes[t][l];
             propMeshes_[t][l] = {(uint32_t)idx.size(), (uint32_t)m.indices.size(), (int32_t)verts.size()};
@@ -172,10 +172,14 @@ void Renderer::createPropMeshes() {
                                        VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
     propIB_ = ctx_->createDeviceBuffer(idx.data(), idx.size() * sizeof(uint16_t),
                                        VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
-    LOGI("Prop meshes: pine %u/%u/%u, broadleaf %u/%u/%u triangles",
-         propMeshes_[kPropPine][0].indexCount / 3, propMeshes_[kPropPine][1].indexCount / 3,
-         propMeshes_[kPropPine][2].indexCount / 3, propMeshes_[kPropBroadleaf][0].indexCount / 3,
-         propMeshes_[kPropBroadleaf][1].indexCount / 3, propMeshes_[kPropBroadleaf][2].indexCount / 3);
+    uint32_t tris[kPropLods] = {};
+    for (int t = 0; t < (int)kPropModelCount; ++t)
+        for (int l = 0; l < kPropLods; ++l) tris[l] += propMeshes_[t][l].indexCount / 3;
+    LOGI("Prop meshes: %u types x %u models, average %u/%u/%u triangles per detail level, %zu vertices",
+         (uint32_t)kPropTypeCount, kPropVariants, tris[0] / kPropModelCount, tris[1] / kPropModelCount,
+         tris[2] / kPropModelCount, verts.size());
+    for (auto& row : meshes)
+        for (PropMesh& m : row) m = {};  // free the CPU copies
 }
 
 void Renderer::createRenderPass(VkImageLayout finalLayout) {
@@ -752,7 +756,7 @@ void Renderer::record(VkCommandBuffer cmd, VkFramebuffer fb, VkExtent2D extent, 
 
 void Renderer::updatePropCells(const DVec3& cam) {
     Vegetation& veg = *vegetation_;
-    const float range = Vegetation::drawDistance(kPropPine);
+    const float range = kMaxPropDistance;
     const float keep = range + 300.0f;  // hysteresis so cells don't flicker in and out
     const float cs = veg.cellSize();
     auto cellDist = [&](int cx, int cz) {
@@ -810,7 +814,7 @@ void Renderer::updatePropCells(const DVec3& cam) {
         rc.cz = cz;
         rc.slot = slot;
         uint32_t n = std::min<uint32_t>((uint32_t)c.instances.size(), slotCapacity_);
-        for (size_t k = 0; k <= kPropTypeCount * kPropSubBlockCount; ++k)
+        for (size_t k = 0; k <= kPropModelCount * kPropSubBlockCount; ++k)
             rc.ranges[k] = std::min(c.ranges[k], n);
         rc.boundsMin = c.boundsMin;
         rc.boundsMax = c.boundsMax;
@@ -843,8 +847,8 @@ void Renderer::drawProps(VkCommandBuffer cmd, const FrameInfo& f) {
         float dz = std::max({z0, 0.0f, -z1});
         return std::sqrt(dx * dx + dz * dz);
     };
-    auto draw = [&](PropType t, int lod, uint32_t first, uint32_t count, uint32_t slot) {
-        const PropMeshRange& m = propMeshes_[t][lod];
+    auto draw = [&](uint32_t model, int lod, uint32_t first, uint32_t count, uint32_t slot) {
+        const PropMeshRange& m = propMeshes_[model][lod];
         vkCmdDrawIndexed(cmd, m.indexCount, count, m.firstIndex, m.vertexOffset,
                          slot * slotCapacity_ + first);
         stats_.props += (int)count;
@@ -866,17 +870,20 @@ void Renderer::drawProps(VkCommandBuffer cmd, const FrameInfo& f) {
             PropType type = (PropType)t;
             float maxD = Vegetation::drawDistance(type);
             if (cellD > maxD) continue;
-            uint32_t tb = rc.ranges[t * kPropSubBlockCount], te = rc.ranges[(t + 1) * kPropSubBlockCount];
+            uint32_t tb = rc.ranges[propBucket(t, 0, 0)], te = rc.ranges[propBucket(t + 1, 0, 0)];
             if (tb == te) continue;
-            if (lodFor(type, cellD) == kPropLods - 1 || (isSmallProp(type) && cellD > 90.0f)) {
-                // Whole cell is far: one draw for every instance of this type.
-                draw(type, lodFor(type, cellD), tb, te - tb, rc.slot);
+            const uint32_t model0 = propModel(t, 0);
+            const int shared = sharedPropLod(isSmallProp(type));
+            if (lodFor(type, cellD) >= shared) {
+                // Whole cell is far: the species' three models share one far mesh, so a single
+                // draw covers every instance of the species in the cell.
+                draw(model0, shared, tb, te - tb, rc.slot);
                 continue;
             }
             // Near cell: per sub-block, so close trees get detail and far ones don't.
             for (int b = 0; b < kPropSubBlockCount; ++b) {
-                uint32_t first = rc.ranges[t * kPropSubBlockCount + b];
-                uint32_t last = rc.ranges[t * kPropSubBlockCount + b + 1];
+                uint32_t first = rc.ranges[propBucket(t, b, 0)];
+                uint32_t last = rc.ranges[propBucket(t, b + 1, 0)];
                 if (first == last) continue;
                 float x0 = ox + (b % kPropSubBlocks) * sub, z0 = oz + (b / kPropSubBlocks) * sub;
                 float d = boxDist(x0 - 6, z0 - 6, x0 + sub + 6, z0 + sub + 6);
@@ -884,7 +891,15 @@ void Renderer::drawProps(VkCommandBuffer cmd, const FrameInfo& f) {
                 Vec3 mn{x0 - 6, rc.boundsMin.y + off.y, z0 - 6},
                      mx{x0 + sub + 6, rc.boundsMax.y + off.y, z0 + sub + 6};
                 if (!boxVisible(planes, mn, mx)) continue;
-                draw(type, lodFor(type, d), first, last - first, rc.slot);
+                int lod = lodFor(type, d);
+                if (lod >= shared) {
+                    draw(model0, shared, first, last - first, rc.slot);
+                    continue;
+                }
+                for (uint32_t v = 0; v < kPropVariants; ++v) {
+                    uint32_t f0 = rc.ranges[propBucket(t, b, v)], f1 = rc.ranges[propBucket(t, b, v) + 1];
+                    if (f1 > f0) draw(propModel(t, v), lod, f0, f1 - f0, rc.slot);
+                }
             }
         }
     }

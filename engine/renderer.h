@@ -88,14 +88,14 @@ private:
     // Props: one mesh buffer for every type/LOD, and a pool of instance "slots", one per
     // prop cell near the camera, in host-visible memory written directly by the CPU.
     struct PropMeshRange { uint32_t firstIndex, indexCount; int32_t vertexOffset; };
-    PropMeshRange propMeshes_[kPropTypeCount][kPropLods]{};
+    PropMeshRange propMeshes_[kPropModelCount][kPropLods]{};
     Buffer propVB_, propIB_, instanceBuf_;
     uint8_t* instanceMapped_ = nullptr;
     uint32_t slotCapacity_ = 0;
     struct ResidentCell {
         int cx, cz;
         uint32_t slot;
-        uint32_t ranges[kPropTypeCount * kPropSubBlockCount + 1];
+        uint32_t ranges[kPropModelCount * kPropSubBlockCount + 1];
         Vec3 boundsMin, boundsMax;
     };
     std::vector<ResidentCell> resident_;

@@ -18,6 +18,8 @@ enum TexLayer : uint32_t {
     kTexFoliage,  // greyscale, tinted by the prop's colour
     kTexMud,      // swamp mud with puddle sheen
     kTexMoss,     // mushroom-forest moss (violet / teal)
+    kTexBirch,    // greyscale papery bark with dark bands and lenticels (birch, beech)
+    kTexFungus,   // greyscale smooth, softly speckled skin (mushroom stalks, cacti, crystals)
     kTexLayerCount
 };
 
