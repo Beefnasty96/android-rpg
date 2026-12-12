@@ -10,7 +10,8 @@ find_package(Threads REQUIRED)
 set(ENGINE ${CMAKE_CURRENT_SOURCE_DIR}/../engine)
 add_executable(rpg_screenshot headless.cpp
     ${ENGINE}/vk_context.cpp ${ENGINE}/world_pack.cpp ${ENGINE}/terrain.cpp ${ENGINE}/renderer.cpp ${ENGINE}/game.cpp
-    ${ENGINE}/biome.cpp ${ENGINE}/textures.cpp ${ENGINE}/vegetation.cpp)
+    ${ENGINE}/biome.cpp ${ENGINE}/textures.cpp ${ENGINE}/vegetation.cpp
+    ${ENGINE}/prop_meshes.cpp)
 target_include_directories(rpg_screenshot PRIVATE ${ENGINE})
 target_link_libraries(rpg_screenshot PRIVATE Vulkan::Vulkan ZLIB::ZLIB Threads::Threads)
 target_compile_options(rpg_screenshot PRIVATE -Wall -Wextra -Wno-missing-field-initializers -O2)

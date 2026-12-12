@@ -18,7 +18,7 @@ layout(location = 3) out vec3 vObjNormal;
 layout(location = 4) out vec3 vColor;
 layout(location = 5) out vec3 vTint;
 layout(location = 6) out float vAO;
-layout(location = 7) flat out float vLayer;
+layout(location = 7) flat out vec2 vLayerGlow;  // x texture layer, y 1 = glows
 
 void main() {
     float range = iExtra.y * 4080.0;
@@ -46,6 +46,8 @@ void main() {
     vColor = pow(inColor.rgb, vec3(2.2)) * 2.0;
     vTint = iTint.rgb * 2.0;
     vAO = inNormal.w;
-    vLayer = floor(inColor.a * 255.0 + 0.5);
+    float layer = floor(inColor.a * 255.0 + 0.5);
+    float glow = layer >= 128.0 ? 1.0 : 0.0;
+    vLayerGlow = vec2(layer - glow * 128.0, glow);
     gl_Position = pc.viewProj * vec4(wp, 1.0);
 }

@@ -46,6 +46,8 @@ float fogFactor(float dist, float fogStart, float fogEnd) {
 #define TEX_FOLIAGE 7.0
 #define TEX_MUD 8.0
 #define TEX_MOSS 9.0
+#define TEX_BIRCH 10.0
+#define TEX_FUNGUS 11.0
 
 // Shared lighting: warm sun plus a cool sky fill.
 const vec3 kSunColor = vec3(1.0, 0.92, 0.80) * 1.15;

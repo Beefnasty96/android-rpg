@@ -172,10 +172,11 @@ void Renderer::createPropMeshes() {
                                        VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
     propIB_ = ctx_->createDeviceBuffer(idx.data(), idx.size() * sizeof(uint16_t),
                                        VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
-    LOGI("Prop meshes: pine %u/%u/%u, broadleaf %u/%u/%u triangles",
-         propMeshes_[kPropPine][0].indexCount / 3, propMeshes_[kPropPine][1].indexCount / 3,
-         propMeshes_[kPropPine][2].indexCount / 3, propMeshes_[kPropBroadleaf][0].indexCount / 3,
-         propMeshes_[kPropBroadleaf][1].indexCount / 3, propMeshes_[kPropBroadleaf][2].indexCount / 3);
+    uint32_t tris[kPropLods] = {};
+    for (int t = 0; t < (int)kPropTypeCount; ++t)
+        for (int l = 0; l < kPropLods; ++l) tris[l] += propMeshes_[t][l].indexCount / 3;
+    LOGI("Prop meshes: %u types, average %u/%u/%u triangles per detail level", (uint32_t)kPropTypeCount,
+         tris[0] / kPropTypeCount, tris[1] / kPropTypeCount, tris[2] / kPropTypeCount);
 }
 
 void Renderer::createRenderPass(VkImageLayout finalLayout) {
@@ -752,7 +753,7 @@ void Renderer::record(VkCommandBuffer cmd, VkFramebuffer fb, VkExtent2D extent, 
 
 void Renderer::updatePropCells(const DVec3& cam) {
     Vegetation& veg = *vegetation_;
-    const float range = Vegetation::drawDistance(kPropPine);
+    const float range = kMaxPropDistance;
     const float keep = range + 300.0f;  // hysteresis so cells don't flicker in and out
     const float cs = veg.cellSize();
     auto cellDist = [&](int cx, int cz) {

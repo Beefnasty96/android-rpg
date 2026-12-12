@@ -123,6 +123,40 @@ int main(int argc, char** argv) {
     DVec3 desert = inRegion(0.56, 0.74, kRegionDesert, high);
     DVec3 jungle = inRegion(0.55, 0.89, kRegionJungle, flat);
 
+    // Species galleries: each biome's trees planted in a row on flat ground a few km from the
+    // biome shot above, natives first, then the three found everywhere. The camera stands
+    // south of the row looking north.
+    struct Gallery { const char* name; DVec3 at; };
+    std::vector<Gallery> galleries;
+    auto gallery = [&](const char* name, double fx, double fz, Region r, std::vector<PropType> natives) {
+        DVec3 at = inRegion(fx, fz, r, [&](double x, double z, float) {
+            float worst = 0, wet = 0;  // flattest dry stretch along the row and in front of it
+            for (int k = -4; k <= 4; ++k) {
+                worst = std::max(worst, T.slopeAt(x + k * 16.0, z));
+                for (double dz : {0.0, 30.0, 60.0})
+                    if (T.waterAt(x + k * 16.0, z + dz) > T.heightAt(x + k * 16.0, z + dz) - 0.5f) wet += 1;
+            }
+            return -6 * worst - wet - (T.roadEdgeDistance(x, z) < 120 ? 5.0f : 0.0f);
+        });
+        game.vegetation().addShowcase(at.x, at.z, natives, 13.0f, 160.0f);
+        galleries.push_back({name, at});
+    };
+    gallery("gallery_forest", 0.545, 0.30, kRegionForest, {kTreeFir, kTreeMaple, kTreeBirch, kTreeBeech, kTreeElm, kTreeElder});
+    gallery("gallery_plains", 0.50, 0.505, kRegionPlains, {kTreePoplar, kTreeBlossom, kTreeHawthorn, kTreeChestnut, kTreeGoldAsh});
+    gallery("gallery_arctic", 0.50, 0.17, kRegionArctic,
+            {kTreeFrostSpruce, kTreeKrummholz, kTreeLarch, kTreeWhitewood, kTreeIcebloom, kTreeJuniper});
+    gallery("gallery_mountains", 0.36, 0.46, kRegionMountains,
+            {kTreeCragPine, kTreeBristlecone, kTreeStoneCedar, kTreeRowan, kTreeEmberleaf});
+    gallery("gallery_desert", 0.545, 0.75, kRegionDesert,
+            {kTreeColumnCactus, kTreeSpikecrown, kTreeDatePalm, kTreeJugtree, kTreeThornAcacia, kTreePaddleCactus});
+    gallery("gallery_swamp", 0.66, 0.66, kRegionSwamp, {kTreeCypress, kTreeWillow, kTreeMangrove, kTreeMossOak, kTreeTupelo});
+    gallery("gallery_shared", 0.47, 0.49, kRegionPlains, {kTreeOak, kTreeWandererPine, kTreeSnag});
+    gallery("gallery_jungle", 0.55, 0.885, kRegionJungle,
+            {kTreeKapok, kTreeCoconutPalm, kTreeBanyan, kTreeFern, kTreeBamboo, kTreeFlameTree});
+    gallery("gallery_mushroom", 0.595, 0.54, kRegionMushroom,
+            {kTreeParasol, kTreeShelfTower, kTreePuffball, kTreeMorel, kTreeInkcap, kTreeGlowcap});
+    const float galleryBack = std::getenv("RPG_GALLERY_BACK") ? (float)std::atof(std::getenv("RPG_GALLERY_BACK")) : 44.0f;
+
     // A dry spot about 150 m from inland water (a pond, lake or stream), and the yaw that faces it.
     auto inlandWater = [&](double x, double z) {
         float w = T.waterAt(x, z);
@@ -181,7 +215,7 @@ int main(int argc, char** argv) {
     // The spawn faces a settlement spot about 850 m along the road (version 3 packs).
     const DVec3 town{spawn.x + std::sin(sy) * 850.0, 0.0, spawn.z - std::cos(sy) * 850.0};
     struct Shot { const char* name; DVec3 at; float yaw; float walk; float lift; float pitch; float flyAlt = 0; };
-    const Shot shots[] = {
+    std::vector<Shot> shots = {
         {"spawn", spawn, sy, 0.0f, 0.0f, -0.05f},
         {"road_down", spawn, sy, 0.0f, 0.0f, -0.45f},
         {"road_aerial", spawn, sy, 0.0f, 0.0f, -0.40f, 60.0f},
@@ -220,6 +254,8 @@ int main(int argc, char** argv) {
         {"fly_high", spawn, sy + 2.5f, 0.0f, 0.0f, -0.25f, 3000.0f},
         {"fly_very_high", DVec3{0.45 * 840000, 0, 0.62 * 840000}, 0.0f, 0.0f, 0.0f, -0.55f, 12000.0f},
     };
+    for (const Gallery& g : galleries)
+        shots.push_back({g.name, DVec3{g.at.x, 0, g.at.z + galleryBack}, 0.0f, 0.0f, 2.0f, 0.16f});
     InputState idle;
     const char* only = std::getenv("RPG_SHOTS");  // optional comma-separated list of shot names
     for (const Shot& s : shots) {

@@ -35,8 +35,11 @@ installs from your browser if Android asks. New builds install over the old one.
 - First-person walking, jumping, swimming, steep-slope blocking.
 - Painted ground textures (grass, dry meadow, forest floor, dirt, rock, sand, snow, mud, fungal
   moss) chosen per region (`engine/biome.cpp`, `engine/textures.cpp`, `engine/shaders/terrain.frag`).
-- Pines, broadleaf and jungle trees, giant mushrooms, drowned swamp trees, cacti, bushes and
-  rocks, placed from the same region rules (`engine/vegetation.cpp`). Plants sway in the wind,
+- 48 tree species: five or six native to each biome (giant fungi in the mushroom forest) plus
+  the wayside oak, wanderer pine and dead snags that grow everywhere. Each species grows in
+  loose groves and biome borders blend. Meshes are built at startup in three detail levels
+  (`engine/prop_meshes.cpp`); which species grow where is in `engine/vegetation.cpp`. Bushes
+  and rocks follow the same region rules. Plants sway in the wind,
   fade in at about 2 km, and block walking (trunks, stalks and big boulders).
 
 ## Layout
