@@ -26,9 +26,10 @@ constexpr uint32_t kGlow = 0x80;  // OR-ed into a part's texture layer: lit from
 // Set on far-away meshes: the shader stretches them by the instance's model (height, width).
 constexpr uint32_t kScaledByInstance = 0x40;
 
-// The model being built. Each species has three models: 0 is the base design, 1 is taller and
-// slimmer, 2 shorter and wider; 1 and 2 also lean and twist, shuffle their random layout
-// (different seeds), move their leaf clumps about and grow a few more or fewer branches.
+// The model being built. Each species has six models, made by bending and reshuffling the base
+// design (model 0): 1 taller and slimmer, 2 shorter and wider, 3 wind-bent and twisted,
+// 4 young and slender, 5 old and broad. All but 0 also reshuffle their random layout
+// (different seeds), move their leaf clumps about and grow more or fewer repeated parts.
 struct Variant {
     int v = 0;
     uint32_t seed = 0;     // added to every random seed
@@ -36,31 +37,50 @@ struct Variant {
     Vec3 lean;             // sideways offset at the top, metres
     float twist = 0;       // radians of turn from foot to top
     float jitter = 0;      // how far leaf clumps wander, as a share of their size
+    int parts = 0;         // -1 fewer, +1 more fronds, roots, poles...
+    int clumps = 0;        // -1 drops a leaf clump, +1 adds one
+    float droop = 1;       // conifer tier droop
+    int tiers = 0;         // extra conifer tiers
     float top = 10;        // the species' height, metres
     bool farShared = false;  // far-away mesh shared by all models (see buildPropMeshes)
 };
 Variant g;
+
+struct VariantStyle { float lean, twist, jitter; int parts, clumps; float droop; int tiers; };
+const VariantStyle kStyles[kPropVariants] = {
+    {0.0f, 0.0f, 0.0f, 0, 0, 1.0f, 0},      // base
+    {0.07f, 0.5f, 0.42f, -1, -1, 0.7f, 1},  // tall, slim
+    {0.09f, -0.6f, 0.42f, 1, 1, 1.4f, -1},  // short, wide
+    {0.17f, 0.9f, 0.55f, 0, -1, 1.1f, 0},   // wind-bent, twisted
+    {0.03f, -0.3f, 0.3f, -1, -1, 0.8f, 0},  // young, slender
+    {0.05f, 0.25f, 0.5f, 1, 1, 1.25f, 1},   // old, broad
+};
 
 void setVariant(int v, float height, uint32_t type) {
     g = Variant{};
     g.v = v;
     g.top = height;
     if (v == 0) return;
+    const VariantStyle& st = kStyles[v];
     float a = hash01((int)type, v, 77u) * 2 * kPi;
     g.seed = 7919u * (uint32_t)v + 101u * type;
     g.h = kVariantHeight[v];
     g.w = kVariantWidth[v];
-    g.lean = Vec3{std::cos(a), 0, std::sin(a)} * (height * (v == 1 ? 0.07f : 0.09f));
-    g.twist = v == 1 ? 0.5f : -0.6f;
-    g.jitter = 0.42f;
+    g.lean = Vec3{std::cos(a), 0, std::sin(a)} * (height * st.lean);
+    g.twist = st.twist;
+    g.jitter = st.jitter;
+    g.parts = st.parts;
+    g.clumps = st.clumps;
+    g.droop = st.droop;
+    g.tiers = st.tiers;
 }
 
 float rnd(int a, int b, uint32_t seed) { return hash01(a, b, seed + g.seed); }
 
 // More or fewer of a repeated part (fronds, roots, poles...) depending on the model.
 int vn(int n) {
-    if (n < 4 || g.v == 0) return n;
-    return std::max(1, n + (int)std::lround(n * 0.25f) * (g.v == 1 ? -1 : 1));
+    if (n < 4 || g.parts == 0) return n;
+    return std::max(1, n + (int)std::lround(n * 0.25f) * g.parts);
 }
 
 // Bends a point of the base design into the current model.
@@ -284,8 +304,8 @@ void addCrown(Part& part, int lod, const std::vector<Blob>& base, float lump, ui
                         (rnd((int)i, 3, seed) - 0.5f) * 2 * j * b.r.z};
             b.r = b.r * (0.82f + 0.36f * rnd((int)i, 4, seed));
         }
-        if (g.v == 1 && blobs.size() > 3) blobs.pop_back();
-        if (g.v == 2 && blobs.size() >= 2) {
+        if (g.clumps < 0 && blobs.size() > 3) blobs.erase(blobs.begin() + 1 + (size_t)(rnd(6, 0, seed) * (blobs.size() - 1)));
+        if (g.clumps > 0 && blobs.size() >= 2) {
             size_t a = (size_t)(rnd(5, 0, seed) * blobs.size()) % blobs.size(), b = (a + 1) % blobs.size();
             Blob n{(blobs[a].c + blobs[b].c) * 0.5f + Vec3{0, blobs[a].r.y * 0.4f, 0}, (blobs[a].r + blobs[b].r) * 0.42f};
             blobs.push_back(n);
@@ -452,9 +472,9 @@ struct ConiferSpec {
 void buildConifer(PropMesh& m, int lod, const ConiferSpec& c) {
     Part bark(c.bark, kTexBark), needles(c.needles, kTexFoliage), snow(kSnowColor, kTexSnow);
     Vec3 crown{0, c.height * 0.5f, 0};
-    int base = c.tiers + (g.v == 1 ? 1 : g.v == 2 ? -1 : 0);
+    int base = c.tiers + g.tiers;
     int tiers = lod == 0 ? base : lod == 1 ? std::max(2, base / 2) : 1;
-    float droopK = g.v == 1 ? 0.7f : g.v == 2 ? 1.4f : 1.0f;
+    float droopK = g.droop;
     int sides = sidesFor(lod, 9, 6, 5);
     if (lod < 2) addTrunk(bark, lod == 0 ? 6 : 4, -1.0f, c.height * (lod == 0 ? 0.95f : 0.5f), c.trunkR, c.trunkR * 0.2f);
     if (lod == 2) {
@@ -979,7 +999,7 @@ void buildSpikecrown(PropMesh& m, int lod) {
     int sides = sidesFor(lod, 6, 4, 3);
     addPath(bark, sides, {{0, -0.5f, 0}, {0.1f, 2.6f, 0}, {0.2f, 3.6f, 0.1f}}, 0.4f, 0.28f);
     const Vec3 tips[4] = {{1.8f, 5.6f, 0.5f}, {-1.6f, 6.2f, -0.4f}, {0.3f, 6.8f, -1.4f}, {-0.2f, 5.0f, 1.6f}};
-    int branches = lod == 2 ? 2 : g.v == 1 ? 3 : 4;
+    int branches = lod == 2 ? 2 : g.parts < 0 ? 3 : 4;
     for (int k = 0; k < branches; ++k) {
         Vec3 elbow = Vec3{0.2f, 3.6f, 0.1f} + (tips[k] - Vec3{0.2f, 3.6f, 0.1f}) * 0.5f + Vec3{0, 0.3f, 0};
         if (lod == 2) addLimb(bark, 3, {0.2f, 3.4f, 0.1f}, tips[k], 0.24f, 0.18f);

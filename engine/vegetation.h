@@ -93,16 +93,17 @@ struct PropInfo {
 const PropInfo& propInfo(uint32_t t);
 // Small props get two detail levels and are drawn per cell, not per sub-block, when far.
 inline bool isSmallProp(uint32_t t) { return propInfo(t).small; }
-// Every prop type comes in three models (variants) that differ in shape, size, lean and branch
+// Every prop type comes in six models (variants) that differ in shape, size, lean and branch
 // layout, so neighbouring trees of one species don't look alike. A "model" is type * 3 + variant;
 // cells sort their instances by model and the renderer draws one mesh per model.
-constexpr uint32_t kPropVariants = 3;
+constexpr uint32_t kPropVariants = 6;
 constexpr uint32_t kPropModelCount = kPropTypeCount * kPropVariants;
 inline uint32_t propModel(uint32_t type, uint32_t variant) { return type * kPropVariants + variant; }
 inline uint32_t propTypeOfModel(uint32_t model) { return model / kPropVariants; }
-// Model 1 is taller and slimmer, model 2 shorter and wider.
-constexpr float kVariantHeight[kPropVariants] = {1.0f, 1.2f, 0.84f};
-constexpr float kVariantWidth[kPropVariants] = {1.0f, 0.84f, 1.2f};
+// Height and width of each model against the base design: 1 tall and slim, 2 short and wide,
+// 3 wind-bent, 4 young and slender, 5 old and broad (keep in sync with shaders/props.vert).
+constexpr float kVariantHeight[kPropVariants] = {1.0f, 1.2f, 0.84f, 1.05f, 1.1f, 0.95f};
+constexpr float kVariantWidth[kPropVariants] = {1.0f, 0.84f, 1.2f, 1.0f, 0.74f, 1.35f};
 // The farthest any prop is drawn.
 constexpr float kMaxPropDistance = 2000.0f;
 constexpr int kPropLods = 3;             // 0 = close-up detail ... 2 = far away

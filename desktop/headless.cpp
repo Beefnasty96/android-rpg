@@ -124,12 +124,12 @@ int main(int argc, char** argv) {
     DVec3 jungle = inRegion(0.55, 0.89, kRegionJungle, flat);
 
     // Species galleries: each biome's trees planted in rows on flat ground a few km from the
-    // biome shot above, three species per row, each species' three models side by side
-    // (gallery_<biome>_1, _2). The camera stands south of the row looking north.
+    // biome shot above, two species per row, each species' six models side by side
+    // (gallery_<biome>_1, _2, _3). The camera stands south of the row looking north.
     struct Gallery { std::string name; DVec3 at; };
     std::vector<Gallery> galleries;
     auto gallery = [&](const char* name, double fx, double fz, Region r, std::vector<PropType> species) {
-        for (size_t part = 0; part * 3 < species.size(); ++part) {
+        for (size_t part = 0; part * 2 < species.size(); ++part) {
             double ox = part * 600.0 / 840000.0;
             DVec3 at = inRegion(fx + ox, fz, r, [&](double x, double z, float) {
                 float worst = 0, wet = 0;  // flattest dry stretch along the row and in front of it
@@ -144,9 +144,9 @@ int main(int argc, char** argv) {
                 return -6 * worst - wet - taken - (T.roadEdgeDistance(x, z) < 120 ? 5.0f : 0.0f);
             });
             std::vector<uint32_t> models;
-            for (size_t k = part * 3; k < std::min(species.size(), part * 3 + 3); ++k)
+            for (size_t k = part * 2; k < std::min(species.size(), part * 2 + 2); ++k)
                 for (uint32_t v = 0; v < kPropVariants; ++v) models.push_back(propModel(species[k], v));
-            game.vegetation().addShowcase(at.x, at.z, models, 12.0f, 160.0f);
+            game.vegetation().addShowcase(at.x, at.z, models, 11.0f, 160.0f);
             galleries.push_back({std::string(name) + "_" + std::to_string(part + 1), at});
         }
     };
@@ -164,7 +164,7 @@ int main(int argc, char** argv) {
             {kTreeKapok, kTreeCoconutPalm, kTreeBanyan, kTreeFern, kTreeBamboo, kTreeFlameTree});
     gallery("gallery_mushroom", 0.595, 0.54, kRegionMushroom,
             {kTreeParasol, kTreeShelfTower, kTreePuffball, kTreeMorel, kTreeInkcap, kTreeGlowcap});
-    const float galleryBack = std::getenv("RPG_GALLERY_BACK") ? (float)std::atof(std::getenv("RPG_GALLERY_BACK")) : 52.0f;
+    const float galleryBack = std::getenv("RPG_GALLERY_BACK") ? (float)std::atof(std::getenv("RPG_GALLERY_BACK")) : 56.0f;
 
     // A dry spot about 150 m from inland water (a pond, lake or stream), and the yaw that faces it.
     auto inlandWater = [&](double x, double z) {
