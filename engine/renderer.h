@@ -7,6 +7,7 @@
 
 #include "vecmath.h"
 #include "terrain.h"
+#include "ui.h"
 #include "vegetation.h"
 #include "vk_context.h"
 
@@ -20,6 +21,7 @@ struct FrameInfo {
     Vec3 zenithColor;  // linear
     float time = 0;
     float fogStart = 400, fogEnd = 4000;
+    const UiBatch* ui = nullptr;  // HUD / menus drawn over the world (optional)
 };
 
 struct RenderStats {
@@ -71,7 +73,15 @@ private:
     VkPipelineLayout sceneLayout_ = VK_NULL_HANDLE, skyLayout_ = VK_NULL_HANDLE;
     VkPipeline skyPipeline_ = VK_NULL_HANDLE, terrainPipeline_ = VK_NULL_HANDLE,
                waterPipeline_ = VK_NULL_HANDLE, propPipeline_ = VK_NULL_HANDLE,
-               farPipeline_ = VK_NULL_HANDLE;
+               farPipeline_ = VK_NULL_HANDLE, uiPipeline_ = VK_NULL_HANDLE;
+
+    // UI vertices: a few host-visible buffers used in turn, so frames in flight keep theirs.
+    static constexpr int kUiBuffers = 3;
+    static constexpr uint32_t kUiMaxVertices = 60000;
+    Buffer uiBuf_[kUiBuffers];
+    void* uiMapped_[kUiBuffers] = {};
+    int uiNext_ = 0;
+    void drawUi(VkCommandBuffer cmd, const UiBatch& ui);
 
     // Far terrain: the whole island at low detail, in blocks for frustum culling.
     struct FarBlock { uint32_t firstIndex, indexCount; Vec3 boundsMin, boundsMax; };
@@ -95,6 +105,7 @@ private:
     struct ResidentCell {
         int cx, cz;
         uint32_t slot;
+        uint32_t version;
         uint32_t ranges[kPropModelCount * kPropSubBlockCount + 1];
         Vec3 boundsMin, boundsMax;
     };

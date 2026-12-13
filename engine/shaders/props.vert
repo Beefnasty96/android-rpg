@@ -34,13 +34,19 @@ void main() {
     // Far meshes are shared by a species' three models: stretch them to this one's shape
     // (keep in sync with kVariantHeight / kVariantWidth in vegetation.h).
     vec3 pos = inPos;
+    float variant = floor(iExtra.z * 255.0 + 0.5);
     if (layer >= 64.0) {
         layer -= 64.0;
-        float variant = floor(iExtra.z * 255.0 + 0.5);
         const vec2 kHW[6] = vec2[6](vec2(1.0, 1.0), vec2(1.2, 0.84), vec2(0.84, 1.2), vec2(1.05, 1.0),
                                     vec2(1.1, 0.74), vec2(0.95, 1.35));
         vec2 hw = kHW[int(clamp(variant, 0.0, 5.0))];
         pos = vec3(pos.x * hw.y, pos.y * hw.x, pos.z * hw.y);
+    }
+    // Flowers, berries and caps of pickable plants: gone once picked (models 3-5). Far-away
+    // plant meshes are shared by all six models, so the picked look is made here.
+    if (layer >= 32.0) {
+        layer -= 32.0;
+        if (variant >= 2.5) pos = vec3(0.0);
     }
 
     float c = cos(iRotScale.x), sn = sin(iRotScale.x);

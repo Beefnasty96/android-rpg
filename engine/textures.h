@@ -20,6 +20,8 @@ enum TexLayer : uint32_t {
     kTexMoss,     // mushroom-forest moss (violet / teal)
     kTexBirch,    // greyscale papery bark with dark bands and lenticels (birch, beech)
     kTexFungus,   // greyscale smooth, softly speckled skin (mushroom stalks, cacti, crystals)
+    kTexFont0,    // UI text: white glyphs, coverage in alpha (font_data.h)
+    kTexFont1,
     kTexLayerCount
 };
 

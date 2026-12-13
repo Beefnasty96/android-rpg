@@ -6,6 +6,7 @@
 #include <map>
 #include <tuple>
 
+#include "alchemy.h"
 #include "biome.h"
 #include "noise.h"
 #include "terrain.h"
@@ -59,6 +60,45 @@ Flora floraFor(Region r) {
                      {kTreeElder, 0.025f}, {kTreeOak, 0.09f}, {kTreeWandererPine, 0.07f}, {kTreeSnag, 0.04f}}, 9};
     }
 }
+
+// ---------------------------------------------------------------------------------------
+// Pickable plants
+// ---------------------------------------------------------------------------------------
+constexpr float kPatchChance = 0.15f;   // chance per 7.5 m candidate of a patch of plants
+constexpr uint32_t kMaxPlantsPerCell = 2600;
+constexpr float kPlantDrawDistance = 140.0f;
+// Plants are drawn larger than life (as games do) so they are easy to spot and pick.
+constexpr float kPlantScale = 1.45f;
+
+// Plants native to each region plus the ones that grow everywhere.
+struct PlantChoice { uint32_t plant; float weight; };
+const std::vector<PlantChoice>& plantsFor(Region r) {
+    static std::vector<PlantChoice> lists[kRegionCount];
+    static bool built = false;
+    if (!built) {
+        for (uint32_t reg = 1; reg < kRegionCount; ++reg)
+            for (uint32_t i = 0; i < kPlantCount; ++i) {
+                const PlantDef& p = plantDef(i);
+                if (p.home == reg || p.home == kAnyRegion) lists[reg].push_back({i, p.weight});
+            }
+        built = true;
+    }
+    return lists[r < kRegionCount ? r : kRegionForest];
+}
+
+// How thickly plants grow in each region.
+float plantDensity(Region r) {
+    switch (r) {
+        case kRegionDesert: return 0.45f;
+        case kRegionArctic: return 0.7f;
+        case kRegionMountains: return 0.8f;
+        case kRegionJungle: case kRegionMushroom: case kRegionSwamp: return 1.25f;
+        default: return 1.0f;
+    }
+}
+
+// Stable id of a plant: its 7.5 m candidate spot and its place in the patch.
+uint64_t plantKey(int gx, int gz, int k) { return (((uint64_t)(uint32_t)gx << 20 | (uint32_t)gz) << 3) | (uint32_t)k; }
 
 bool isConifer(PropType t) {
     switch (t) {
@@ -140,7 +180,7 @@ void Vegetation::init(const Terrain* terrain) {
     perSide_ = (int)std::ceil(cellSize_ / kGridStep);
     gridStep_ = cellSize_ / perSide_;
     // At most one tree-or-bush per candidate, plus rocks (capped at a quarter).
-    maxPerCell_ = (uint32_t)(perSide_ * perSide_ + perSide_ * perSide_ / 4);
+    maxPerCell_ = (uint32_t)(perSide_ * perSide_ + perSide_ * perSide_ / 4) + kMaxPlantsPerCell;
 }
 
 double Vegetation::cellOriginX(int cx) const { return cx * (double)cellSize_; }
@@ -162,6 +202,7 @@ const PropCell& Vegetation::cell(int cx, int cz) {
         PropCell c;
         c.cx = cx;
         c.cz = cz;
+        c.version = cellVersion(cx, cz);
         generate(c);
         it = cache_.emplace(key, std::move(c)).first;
     }
@@ -208,6 +249,87 @@ void Vegetation::generate(PropCell& c) const {
         return false;
     };
 
+    // A patch of one plant species around a candidate spot: a few to several plants within a
+    // few metres. Each species grows in loose drifts, so you find fields of one flower.
+    uint32_t plantCount = 0;
+    auto plantPatch = [&](int gx, int gz, float x, float z, Region region, const Biome& b, float slope, bool shoreOnly) {
+        if (plantCount >= kMaxPlantsPerCell || slope > 0.5f) return;
+        double wx = wox + x, wz = woz + z;
+        if (t.inClearing(wx, wz) || t.roadEdgeDistance(wx, wz) < 2.5f) return;
+        // Look the biome up a little way off so borders blend, as trees do.
+        Region home = region;
+        double jx = wx + (hash01(gx, gz, 41u) - 0.5f) * 140.0f, jz = wz + (hash01(gx, gz, 42u) - 0.5f) * 140.0f;
+        if (t.isLoaded(jx, jz)) {
+            Region r = (Region)t.regionAt(jx, jz);
+            if (r != kRegionOcean) home = r;
+        }
+        const std::vector<PlantChoice>& list = plantsFor(home);
+        float shade = smoothstepf(0.04f, 0.35f, b.trees);
+        float rocky = smoothstepf(0.08f, 0.3f, slope) + b.rocky;
+        // Wet plants want water within ~12 m.
+        bool nearWater = shoreOnly;
+        for (int k = 0; k < 4 && !nearWater; ++k) {
+            double a = k * kPi * 0.5 + 0.4;
+            double px = wx + std::cos(a) * 12.0, pz = wz + std::sin(a) * 12.0;
+            if (t.isLoaded(px, pz) && t.waterAt(px, pz) > t.heightAt(px, pz) - 0.3f) nearWater = true;
+        }
+        float w[kPlantCount], total = 0;
+        for (size_t k = 0; k < list.size(); ++k) {
+            const PlantDef& p = plantDef(list[k].plant);
+            float grove = valueNoise((float)wx * 0.011f + list[k].plant * 13.7f, (float)wz * 0.011f + list[k].plant * 7.9f,
+                                     2000u + list[k].plant);
+            float wk = list[k].weight * (0.1f + 2.0f * smoothstepf(0.35f, 0.75f, grove));
+            switch (p.habitat) {
+                case kHabShade: wk *= 0.15f + 1.7f * shade; break;
+                case kHabOpen: wk *= 1.2f - 1.0f * shade; break;
+                case kHabWet: wk *= nearWater ? 5.0f : 0.08f; break;
+                case kHabRocky: wk *= 0.25f + 2.5f * rocky; break;
+                default: break;
+            }
+            if (shoreOnly && p.habitat != kHabWet) wk = 0;
+            w[k] = wk;
+            total += wk;
+        }
+        if (total <= 0) return;
+        float pick = hash01(gx, gz, 43u) * total;
+        size_t k = 0;
+        while (k < list.size() - 1 && pick >= w[k]) pick -= w[k++];
+        uint32_t plant = list[k].plant;
+        const PlantDef& def = plantDef(plant);
+        PropType type = (PropType)(kPlantFirst + plant);
+        int n = 1 + (int)(hash01(gx, gz, 44u) * (def.weight < 0.3f ? 2.0f : 5.0f));
+        float spread = def.look.height > 1.0f ? 3.2f : 2.4f;
+        for (int m = 0; m < n && plantCount < kMaxPlantsPerCell; ++m) {
+            float a = hash01(gx, gz, 50u + m) * 2 * kPi, r = (m == 0 ? 0.0f : 0.5f + spread * hash01(gx, gz, 60u + m));
+            float px = x + std::cos(a) * r, pz = z + std::sin(a) * r;
+            if (px < 0 || pz < 0 || px >= cellSize_ || pz >= cellSize_ || px > maxX - 1 || pz > maxZ - 1) continue;
+            float ph = heightAt(px, pz);
+            float pw = t.waterAt(wox + px, woz + pz);
+            if (pw > ph - 0.02f) continue;  // no plants under water
+            if (!shows.empty() && inShowcase(px, pz)) continue;
+            uint64_t key = plantKey(gx, gz, m);
+            bool picked = picked_.count(key) != 0;
+            PropInstance in{};
+            in.pos[0] = px; in.pos[1] = ph - 0.04f; in.pos[2] = pz;
+            in.rotation = hash01(gx, gz, 70u + m) * 2 * kPi;
+            in.scale = kPlantScale * (0.8f + 0.4f * hash01(gx, gz, 80u + m));
+            float br = 0.9f + 0.2f * hash01(gx, gz, 90u + m);
+            setTint(in, br, br, br);
+            in.extra[0] = propInfo(type).wind;
+            in.extra[1] = (uint8_t)(kPlantDrawDistance / 16.0f);
+            uint32_t variant = std::min(2u, (uint32_t)(hash01(gx, gz, 100u + m) * 3)) + (picked ? kPickedVariant : 0);
+            in.extra[2] = (uint8_t)variant;
+            int sx = std::clamp((int)(px / subSize), 0, kPropSubBlocks - 1);
+            int sz = std::clamp((int)(pz / subSize), 0, kPropSubBlocks - 1);
+            placed.push_back({in, propBucket((uint32_t)type, (uint32_t)(sz * kPropSubBlocks + sx), variant)});
+            float size = def.look.height * in.scale;
+            minY = std::min(minY, in.pos[1] - 1.0f);
+            maxY = std::max(maxY, in.pos[1] + size * 1.3f);
+            c.plants.push_back({{px, in.pos[1], pz}, size, plant, key, picked});
+            ++plantCount;
+        }
+    };
+
     for (int j = 0; j < perSide_; ++j)
         for (int i = 0; i < perSide_; ++i) {
             int gx = c.cx * perSide_ + i, gz = c.cz * perSide_ + j;
@@ -216,10 +338,21 @@ void Vegetation::generate(PropCell& c) const {
             if (x > maxX - 1 || z > maxZ - 1) continue;
             if (!shows.empty() && inShowcase(x, z)) continue;
             float h = heightAt(x, z);
-            if (t.waterAt(wox + x, woz + z) > h - 0.4f) continue;  // in or at the edge of water
+            float water = t.waterAt(wox + x, woz + z);
+            bool shore = water > h - 0.4f;  // in or at the edge of water
+            if (shore && water > h - 0.02f) continue;  // under water
             float slope = t.slopeAt(wox + x, woz + z);
             float sand = t.sandAt(wox + x, woz + z);
             Region region = (Region)t.regionAt(wox + x, woz + z);
+            if (region == kRegionOcean) continue;
+            if (shore) {
+                // The water's edge: only water-loving plants grow here.
+                if (hash01(gx, gz, 40u) < kPatchChance * 2.5f) {
+                    Biome b = biomeAt((float)(wox + x), (float)(woz + z), slope, sand, h, region);
+                    plantPatch(gx, gz, x, z, region, b, slope, true);
+                }
+                continue;
+            }
             Biome b = biomeAt((float)(wox + x), (float)(woz + z), slope, sand, h, region);
 
             // Roads and settlement spots stay open: nothing grows on a road or within a few
@@ -331,6 +464,10 @@ void Vegetation::generate(PropCell& c) const {
                 if (r.scale > 0.8f) c.colliders.insert(c.colliders.end(), {rx, rz, 0.95f * r.scale});
                 ++rocks;
             }
+
+            // Pickable plants, in patches.
+            if (hash01(gx, gz, 40u) < kPatchChance * plantDensity(region) * (1.0f - 0.7f * b.snow))
+                plantPatch(gx, gz, x, z, region, b, slope, false);
         }
 
     for (const Showcase* s : shows)
@@ -340,9 +477,9 @@ void Vegetation::generate(PropCell& c) const {
             if (x < 0 || z < 0 || x >= cellSize_ || z >= cellSize_ || x > maxX - 1 || z > maxZ - 1) continue;
             PropType type = (PropType)propTypeOfModel(s->models[k]);
             PropInstance in{};
-            in.pos[0] = x; in.pos[1] = heightAt(x, z) - 0.15f; in.pos[2] = z;
+            in.pos[0] = x; in.pos[1] = heightAt(x, z) - (isPlantType(type) ? 0.04f : 0.15f); in.pos[2] = z;
             in.rotation = 0.5f;
-            in.scale = 1.0f;
+            in.scale = isPlantType(type) ? kPlantScale : 1.0f;
             setTint(in, 1, 1, 1);
             in.extra[0] = propInfo(type).wind;
             in.extra[1] = (uint8_t)(drawDistance(type) / 16.0f);
@@ -351,7 +488,7 @@ void Vegetation::generate(PropCell& c) const {
             int sz = std::clamp((int)(z / subSize), 0, kPropSubBlocks - 1);
             placed.push_back({in, propBucket(type, (uint32_t)(sz * kPropSubBlocks + sx), s->models[k] % kPropVariants)});
             minY = std::min(minY, in.pos[1] - 1.0f);
-            maxY = std::max(maxY, in.pos[1] + height(type));
+            maxY = std::max(maxY, in.pos[1] + height(type) * in.scale);
         }
 
     // Counting sort into (type, sub-block) buckets.
@@ -366,6 +503,74 @@ void Vegetation::generate(PropCell& c) const {
     if (placed.empty()) { minY = 0; maxY = 0; }
     c.boundsMin = Vec3{ox - 6, minY, oz - 6};
     c.boundsMax = Vec3{ox + cellSize_ + 6, maxY, oz + cellSize_ + 6};
+}
+
+uint32_t Vegetation::cellVersion(int cx, int cz) const {
+    auto it = versions_.find(cz * cellsX_ + cx);
+    return it == versions_.end() ? 0u : it->second;
+}
+
+void Vegetation::touchCell(uint64_t key) {
+    int gx = (int)(key >> 23), gz = (int)((key >> 3) & 0xFFFFF);
+    int cx = gx / perSide_, cz = gz / perSide_;
+    int ck = cz * cellsX_ + cx;
+    versions_[ck]++;
+    cache_.erase(ck);  // made again, with the plant's new look, next time it is asked for
+}
+
+void Vegetation::pick(uint64_t key, double now) {
+    picked_[key] = now;
+    touchCell(key);
+}
+
+void Vegetation::regrow(double now, double regrowSeconds) {
+    for (auto it = picked_.begin(); it != picked_.end();) {
+        if (now - it->second >= regrowSeconds) {
+            uint64_t key = it->first;
+            it = picked_.erase(it);
+            touchCell(key);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void Vegetation::setPickedPlants(const std::unordered_map<uint64_t, double>& p) {
+    for (auto& kv : picked_) touchCell(kv.first);
+    picked_ = p;
+    for (auto& kv : picked_) touchCell(kv.first);
+}
+
+bool Vegetation::findPlant(const DVec3& eye, const Vec3& dir, float reach, PlantHit& out) {
+    if (!terrain_) return false;
+    int cx0 = (int)std::floor((eye.x - reach) / cellSize_), cx1 = (int)std::floor((eye.x + reach) / cellSize_);
+    int cz0 = (int)std::floor((eye.z - reach) / cellSize_), cz1 = (int)std::floor((eye.z + reach) / cellSize_);
+    float best = 1.0f;
+    bool found = false;
+    for (int cz = cz0; cz <= cz1; ++cz)
+        for (int cx = cx0; cx <= cx1; ++cx) {
+            if (cx < 0 || cz < 0 || cx >= cellsX_ || cz >= cellsZ_ || !cellReady(cx, cz)) continue;
+            const PropCell& c = cell(cx, cz);
+            const double ox = cellOriginX(cx), oz = cellOriginZ(cz);
+            for (const PlantSpot& p : c.plants) {
+                if (p.picked) continue;
+                float vx = (float)(ox + p.pos[0] - eye.x), vz = (float)(oz + p.pos[2] - eye.z);
+                if (vx * vx + vz * vz > reach * reach) continue;
+                float vy = (float)(p.pos[1] + p.size * 0.5f - eye.y);
+                float along = vx * dir.x + vy * dir.y + vz * dir.z;
+                if (along < 0.2f) continue;
+                float ex = vx - dir.x * along, ey = vy - dir.y * along, ez = vz - dir.z * along;
+                float d = std::sqrt(ex * ex + ey * ey + ez * ez);
+                // Generous: anything roughly under the crosshair counts, closer plants win ties.
+                float score = d / (0.35f + p.size * 0.45f) + along * 0.02f;
+                if (score < best) {
+                    best = score;
+                    out = {p.plant, p.key, DVec3{ox + p.pos[0], (double)p.pos[1], oz + p.pos[2]}};
+                    found = true;
+                }
+            }
+        }
+    return found;
 }
 
 void Vegetation::addShowcase(double x, double z, const std::vector<uint32_t>& models, float spacing,
