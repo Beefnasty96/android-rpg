@@ -19,6 +19,11 @@ installs from your browser if Android asks. New builds install over the old one.
 | Jump | A | Quick tap on the right half |
 | Sprint | L1, L2 or click left stick | Push the touch stick all the way out |
 | Fast travel (testing) | R1 or R2 | n/a |
+| Pick the plant you're looking at | X | Tap the Pick button |
+| Open / close the satchel | Start or Select | Tap Satchel (phone back closes it) |
+| Satchel: choose / switch tab | D-pad or left stick | Tap a row / tab |
+| Satchel: add to mortar, drink | A | Tap the row again, or the button |
+| Satchel: brew / eat | X / Y | Brew / Eat buttons |
 
 ## Current state
 
@@ -35,6 +40,17 @@ installs from your browser if Android asks. New builds install over the old one.
 - First-person walking, jumping, swimming, steep-slope blocking.
 - Painted ground textures (grass, dry meadow, forest floor, dirt, rock, sand, snow, mud, fungal
   moss) chosen per region (`engine/biome.cpp`, `engine/textures.cpp`, `engine/shaders/terrain.frag`).
+- Alchemy: 80 pickable plants and mushrooms, nine native to each biome plus eight that grow
+  everywhere, in drifts of one species (some like shade, open ground, wet shores or rocks).
+  Look at one and pick it: the ingredient goes into your satchel and the plant shows as picked
+  until it grows back after an hour of play. Every ingredient has four of 28 effects; eating one
+  teaches its first effect, and brewing two or three that share effects makes a potion (or a
+  poison) and teaches those effects. The alchemy skill rises as you brew and makes potions
+  stronger. Swiftness, Slow, Leaping, Feather Fall, Paralysis, health / magicka / stamina and
+  regeneration already work; the rest wait for combat and other systems. Plants and effects
+  are in `engine/alchemy.cpp`, plant models in `engine/prop_meshes.cpp` (`buildPlant`),
+  placement in `engine/vegetation.cpp`, the HUD and satchel screen in `engine/game_ui.cpp`.
+  Progress (satchel, picked plants, stats) is saved on the phone between sessions.
 - 48 tree species: five or six native to each biome (giant fungi in the mushroom forest) plus
   the wayside oak, wanderer pine and dead snags that grow everywhere. Each species grows in
   loose groves and biome borders blend. Meshes are built at startup in three detail levels
@@ -58,5 +74,8 @@ installs from your browser if Android asks. New builds install over the old one.
   (about 25 minutes on 4 cores; `--tiles x0,z0,x1,z1` builds a few tiles for testing). The
   "Build world data" workflow does this on GitHub and publishes the `island-v4` release, which the
   app downloads on first launch.
+- UI font: `python3 tools/bake_font.py` bakes DejaVu Serif into `engine/font_data.h`.
 - Screenshots without a GPU: build `desktop/` with CMake and run
   `rpg_screenshot <island-v4.mwp> <out_prefix>` with a Vulkan driver such as lavapipe.
+  `RPG_SHOTS=plants_forest_1,ui_satchel,...` picks views: `plants_<biome>_1..3` show each
+  biome's plants (two fresh, one picked per species), `ui_*` the HUD and satchel screen.

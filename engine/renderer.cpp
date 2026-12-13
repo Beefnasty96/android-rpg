@@ -10,6 +10,8 @@
 #include "shaders/gen/far_vert.h"
 #include "shaders/gen/props_frag.h"
 #include "shaders/gen/props_vert.h"
+#include "shaders/gen/ui_frag.h"
+#include "shaders/gen/ui_vert.h"
 #include "shaders/gen/sky_frag.h"
 #include "shaders/gen/sky_vert.h"
 #include "shaders/gen/terrain_frag.h"
@@ -374,6 +376,20 @@ void Renderer::createPipelines() {
         {6, 1, VK_FORMAT_R8G8B8A8_UNORM, offsetof(PropInstance, extra)}};
     propPipeline_ = makePipeline(spv_props_vert, sizeof(spv_props_vert), spv_props_frag,
                                  sizeof(spv_props_frag), sceneLayout_, pb, pa, true, true, false);
+
+    std::vector<VkVertexInputBindingDescription> ub = {{0, sizeof(UiVertex), VK_VERTEX_INPUT_RATE_VERTEX}};
+    std::vector<VkVertexInputAttributeDescription> ua = {
+        {0, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(UiVertex, pos)},
+        {1, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(UiVertex, uv)},
+        {2, 0, VK_FORMAT_R32_SFLOAT, offsetof(UiVertex, layer)},
+        {3, 0, VK_FORMAT_R8G8B8A8_UNORM, offsetof(UiVertex, color)}};
+    uiPipeline_ = makePipeline(spv_ui_vert, sizeof(spv_ui_vert), spv_ui_frag, sizeof(spv_ui_frag), sceneLayout_, ub,
+                               ua, false, false, true);
+    for (int i = 0; i < kUiBuffers; ++i) {
+        uiBuf_[i] = ctx_->createBuffer((VkDeviceSize)kUiMaxVertices * sizeof(UiVertex), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+                                       VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        VK_CHECK(vkMapMemory(ctx_->device, uiBuf_[i].memory, 0, VK_WHOLE_SIZE, 0, &uiMapped_[i]));
+    }
 }
 
 void Renderer::uploadTerrain(const Terrain& t, Vegetation* vegetation) {
@@ -751,7 +767,19 @@ void Renderer::record(VkCommandBuffer cmd, VkFramebuffer fb, VkExtent2D extent, 
         vkCmdBindIndexBuffer(cmd, g.wib.buffer, 0, VK_INDEX_TYPE_UINT32);
         vkCmdDrawIndexed(cmd, g.waterIndexCount, 1, 0, 0, 0);
     }
+    if (f.ui && !f.ui->vertices().empty()) drawUi(cmd, *f.ui);
     vkCmdEndRenderPass(cmd);
+}
+
+void Renderer::drawUi(VkCommandBuffer cmd, const UiBatch& ui) {
+    int b = uiNext_;
+    uiNext_ = (uiNext_ + 1) % kUiBuffers;
+    uint32_t n = std::min<uint32_t>((uint32_t)ui.vertices().size(), kUiMaxVertices);
+    std::memcpy(uiMapped_[b], ui.vertices().data(), n * sizeof(UiVertex));
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, uiPipeline_);
+    VkDeviceSize zero = 0;
+    vkCmdBindVertexBuffers(cmd, 0, 1, &uiBuf_[b].buffer, &zero);
+    vkCmdDraw(cmd, n, 1, 0, 0);
 }
 
 void Renderer::updatePropCells(const DVec3& cam) {
@@ -766,9 +794,11 @@ void Renderer::updatePropCells(const DVec3& cam) {
         return (float)std::sqrt(dx * dx + dz * dz);
     };
 
-    // Release cells that are now far away.
+    // Release cells that are now far away, or changed (a plant picked or grown back): those
+    // are uploaded again below, into a fresh slot so frames in flight keep the old one.
     for (size_t i = 0; i < resident_.size();) {
-        if (cellDist(resident_[i].cx, resident_[i].cz) > keep) {
+        if (cellDist(resident_[i].cx, resident_[i].cz) > keep ||
+            resident_[i].version != veg.cellVersion(resident_[i].cx, resident_[i].cz)) {
             freeSlots_.push_back({resident_[i].slot, frame_});
             resident_[i] = resident_.back();
             resident_.pop_back();
@@ -813,6 +843,7 @@ void Renderer::updatePropCells(const DVec3& cam) {
         rc.cx = cx;
         rc.cz = cz;
         rc.slot = slot;
+        rc.version = c.version;
         uint32_t n = std::min<uint32_t>((uint32_t)c.instances.size(), slotCapacity_);
         for (size_t k = 0; k <= kPropModelCount * kPropSubBlockCount; ++k)
             rc.ranges[k] = std::min(c.ranges[k], n);
@@ -838,6 +869,7 @@ void Renderer::drawProps(VkCommandBuffer cmd, const FrameInfo& f) {
     extractPlanes(f.viewProj, planes);
     const float sub = vegetation_->cellSize() / kPropSubBlocks;
     auto lodFor = [](PropType t, float d) {
+        if (isPlantType(t)) return d < 40.0f ? 0 : 1;  // the full detail only up close
         if (isSmallProp(t)) return d < 90.0f ? 0 : 1;
         return d < 110.0f ? 0 : d < 450.0f ? 1 : 2;
     };
@@ -934,6 +966,12 @@ void Renderer::destroy() {
     vkDestroyDescriptorPool(dev, descPool_, nullptr);
     vkDestroyDescriptorSetLayout(dev, setLayout_, nullptr);
     vkDestroyPipeline(dev, propPipeline_, nullptr);
+    vkDestroyPipeline(dev, uiPipeline_, nullptr);
+    for (int i = 0; i < kUiBuffers; ++i) {
+        if (uiMapped_[i]) vkUnmapMemory(dev, uiBuf_[i].memory);
+        uiMapped_[i] = nullptr;
+        ctx_->destroyBuffer(uiBuf_[i]);
+    }
     vkDestroyPipeline(dev, skyPipeline_, nullptr);
     vkDestroyPipeline(dev, terrainPipeline_, nullptr);
     vkDestroyPipeline(dev, waterPipeline_, nullptr);

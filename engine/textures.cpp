@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 
+#include "font_data.h"
 #include "noise.h"
 
 namespace rpg {
@@ -186,7 +187,7 @@ size_t TextureArrayData::offset(uint32_t layer, uint32_t mip) const {
 
 TextureArrayData generateWorldTextures() {
     using Painter = Px (*)(float, float);
-    const Painter painters[kTexLayerCount] = {grass, forestFloor, dirt, rock, sand, snow, bark, foliage, mud, moss, birch, fungus};
+    const Painter painters[kTexFont0] = {grass, forestFloor, dirt, rock, sand, snow, bark, foliage, mud, moss, birch, fungus};
 
     TextureArrayData out;
     out.size = kTexSize;
@@ -198,6 +199,30 @@ TextureArrayData generateWorldTextures() {
     std::vector<Px> level, next;
     for (uint32_t layer = 0; layer < kTexLayerCount; ++layer) {
         uint32_t s = kTexSize;
+        if (layer >= kTexFont0) {
+            // Text: white, with the glyph coverage as alpha (not sRGB-encoded).
+            static_assert(kTexSize == 256, "font layers are 256 x 256");
+            const uint8_t* src = kFontPixels + (size_t)(layer - kTexFont0) * 256 * 128;
+            std::vector<float> a((size_t)s * s), na;
+            for (size_t i = 0; i < a.size(); ++i) a[i] = ((src[i / 2] >> (i % 2 ? 0 : 4)) & 15) / 15.0f;
+            for (uint32_t mip = 0; mip < out.mipLevels; ++mip) {
+                uint8_t* dst = out.pixels.data() + out.offset(layer, mip);
+                for (size_t i = 0; i < (size_t)s * s; ++i) {
+                    dst[i * 4 + 0] = dst[i * 4 + 1] = dst[i * 4 + 2] = 255;
+                    dst[i * 4 + 3] = (uint8_t)std::lround(a[i] * 255);
+                }
+                if (s == 1) break;
+                uint32_t ns = s / 2;
+                na.assign((size_t)ns * ns, 0.0f);
+                for (uint32_t y = 0; y < ns; ++y)
+                    for (uint32_t x = 0; x < ns; ++x)
+                        na[(size_t)y * ns + x] = (a[(2 * y) * s + 2 * x] + a[(2 * y) * s + 2 * x + 1] +
+                                                  a[(2 * y + 1) * s + 2 * x] + a[(2 * y + 1) * s + 2 * x + 1]) * 0.25f;
+                a.swap(na);
+                s = ns;
+            }
+            continue;
+        }
         level.resize((size_t)s * s);
         for (uint32_t y = 0; y < s; ++y)
             for (uint32_t x = 0; x < s; ++x)

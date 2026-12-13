@@ -76,6 +76,42 @@ void Game::update(float dt, const InputState& in) {
     dt = std::min(dt, 0.1f);
     time_ += dt;
     Player& p = player_;
+    touchMode_ = in.touchMode;
+    for (Toast& t : toasts_) t.age += dt;
+    while (!toasts_.empty() && toasts_.front().age > 4.0f) toasts_.erase(toasts_.begin());
+
+    // The satchel screen pauses the game.
+    if (in.menu) {
+        menuOpen_ = !menuOpen_;
+        mortar_.clear();
+    }
+    if (menuOpen_) {
+        updateMenu(in);
+        return;
+    }
+    clock_ += dt;
+    if (in.tap)
+        for (const Button& b : buttons_)
+            if (in.tapX >= b.x && in.tapX < b.x + b.w && in.tapY >= b.y && in.tapY < b.y + b.h) {
+                pressButton(b.id);
+                break;
+            }
+    updateEffects(dt);
+    // After moving: what plant is under the crosshair, picking it, and plants growing back.
+    auto afterMove = [&]() {
+        hasTarget_ = false;
+        if (!p.flying && !p.swimming) {
+            float cp = std::cos(p.pitch);
+            Vec3 look{std::sin(p.yaw) * cp, std::sin(p.pitch), -std::cos(p.yaw) * cp};
+            hasTarget_ = vegetation_.findPlant(p.pos + DVec3{0, kEyeHeight, 0}, look, 3.3f, target_);
+        }
+        if (in.interact && hasTarget_) pickTarget();
+        if (clock_ >= nextRegrowCheck_) {
+            vegetation_.regrow(clock_, kRegrowSeconds);
+            nextRegrowCheck_ = clock_ + 5.0;
+        }
+    };
+    const bool paralysed = effectMagnitude(kParalysis) > 0;
 
     // Look
     p.yaw += in.lookX * kStickTurnRate * dt + in.lookDeltaYaw;
@@ -104,10 +140,14 @@ void Game::update(float dt, const InputState& in) {
     }
     if (p.flying) {
         flyUpdate(dt, in, mx, my, fwd, right);
+        afterMove();
         return;
     }
+    if (paralysed) mx = my = 0;
     float speed = in.travel ? kTravelSpeed : p.swimming ? kSwimSpeed
                 : in.sprint ? kSprintSpeed : kWalkSpeed;
+    if (!in.travel)
+        speed *= std::max(0.2f, 1.0f + effectMagnitude(kSwiftness) / 100.0f - effectMagnitude(kSlow) / 100.0f);
     if (in.travel && p.swimming) speed = kTravelSpeed;
     Vec3 move = (fwd * my + right * mx) * (speed * dt);
     DVec3 next = p.pos + DVec3{move.x, 0.0, move.z};
@@ -147,11 +187,13 @@ void Game::update(float dt, const InputState& in) {
         p.onGround = false;
         if (p.pos.y < ground) p.pos.y = ground;
     } else {
-        if (in.jump && p.onGround) {
-            p.vy = kJumpSpeed;
+        if (in.jump && p.onGround && !paralysed) {
+            p.vy = kJumpSpeed * std::sqrt(1.0f + effectMagnitude(kLeaping) / 40.0f);
             p.onGround = false;
         }
-        p.vy -= kGravity * dt;
+        bool feather = effectMagnitude(kFeatherFall) > 0 && p.vy < 0;
+        p.vy -= kGravity * (feather ? 0.25f : 1.0f) * dt;
+        if (feather) p.vy = std::max(p.vy, -3.5f);
         p.pos.y += p.vy * dt;
         if (p.pos.y <= ground) {
             p.pos.y = ground;
@@ -164,6 +206,7 @@ void Game::update(float dt, const InputState& in) {
             p.onGround = false;
         }
     }
+    afterMove();
 }
 
 // Flying: no gravity, the stick moves where the camera looks (look down to dive, up to

@@ -10,8 +10,10 @@
 #include <array>
 #include <cmath>
 #include <map>
+#include <string>
 #include <tuple>
 
+#include "alchemy.h"
 #include "noise.h"
 #include "textures.h"
 #include "vegetation.h"
@@ -1435,12 +1437,498 @@ void buildGlowcap(PropMesh& m, int lod) {
     gills.emit(m, false);
 }
 
+// ---------------------------------------------------------------------------------------
+// Pickable plants and mushrooms (alchemy ingredients)
+// ---------------------------------------------------------------------------------------
+// Every plant is built from its entry in the plant table (alchemy.cpp): a form (rosette, tuft,
+// shrub...) and the part you pick (cups, bells, berries, caps...). Models 0-2 are three looks
+// of the plant; 3-5 are the same looks once picked. Blooms are marked so the far-away mesh,
+// which all six models share, can hide them on picked plants (see props.vert).
+constexpr uint32_t kBloomFlag = 0x20;
+bool gPicked = false;
+
+// A tiny octahedron: berries, buds, beads in a flower spike. scale stretches it per axis.
+void addGem(Part& part, Vec3 c, Vec3 r) {
+    Vec3 px = c + Vec3{r.x, 0, 0}, nx = c - Vec3{r.x, 0, 0}, py = c + Vec3{0, r.y, 0}, ny = c - Vec3{0, r.y, 0},
+         pz = c + Vec3{0, 0, r.z}, nz = c - Vec3{0, 0, r.z};
+    part.tri(py, pz, px, 1.0f); part.tri(py, px, nz, 1.0f); part.tri(py, nz, nx, 1.0f); part.tri(py, nx, pz, 1.0f);
+    part.tri(ny, px, pz, 0.6f); part.tri(ny, nz, px, 0.6f); part.tri(ny, nx, nz, 0.6f); part.tri(ny, pz, nx, 0.6f);
+}
+
+// A grass blade or reed leaf: a tapering strip that bends over as it rises (two-sided part).
+void addBlade(Part& part, Vec3 base, float yaw, float len, float width, float bend, int segs) {
+    Vec3 out = dirFromYaw(yaw), side{-out.z, 0, out.x};
+    Vec3 prevL = base - side * (width * 0.5f), prevR = base + side * (width * 0.5f);
+    for (int i = 1; i <= segs; ++i) {
+        float t = i / (float)segs;
+        Vec3 c = base + out * (bend * len * t * t) + Vec3{0, len * t * (1.0f - 0.35f * bend * t), 0};
+        float w = width * 0.5f * (1.0f - t * 0.92f);
+        Vec3 l = c - side * w, r = c + side * w;
+        float ao0 = 0.45f + 0.55f * (i - 1) / segs, ao1 = 0.45f + 0.55f * t;
+        part.quad(prevL, prevR, r, l, ao0, ao1);
+        prevL = l;
+        prevR = r;
+    }
+}
+
+// A flat leaf (oval, folded a little along its midrib) from base pointing out along yaw,
+// tilted up by `rise` radians (two-sided part).
+void addLeaf(Part& part, Vec3 base, float yaw, float rise, float len, float width, int segs = 3) {
+    Vec3 out = dirFromYaw(yaw, rise), side = normalize(cross(out, Vec3{0, 1, 0}));
+    Vec3 up = normalize(cross(side, out));
+    Vec3 prevC = base, prevL = base, prevR = base;
+    for (int i = 1; i <= segs; ++i) {
+        float t = i / (float)segs;
+        Vec3 c = base + out * (len * t) - Vec3{0, len * 0.25f * t * t, 0};  // tip droops
+        float w = width * 0.5f * std::sin(kPi * std::min(t, 0.999f));
+        Vec3 l = c - side * w - up * (w * 0.25f), r = c + side * w - up * (w * 0.25f);
+        float ao0 = 0.55f + 0.45f * (i - 1) / segs, ao1 = 0.55f + 0.45f * t;
+        part.quad(prevC, prevL, l, c, ao0, ao1);
+        part.quad(prevC, c, r, prevR, ao0, ao1);
+        prevC = c; prevL = l; prevR = r;
+    }
+}
+
+// One flower or fruit head of the given kind at `p`, `s` across, facing up (or hanging for bells).
+void addBloom(Part& petals, Part& centre, BloomKind kind, Vec3 p, float s, uint32_t seed, int lod) {
+    switch (kind) {
+        case kBloomCup: case kBloomStar: {
+            int n = lod == 0 ? 5 : 3;
+            float lift = kind == kBloomCup ? 0.75f : 0.15f;
+            for (int i = 0; i < n; ++i) {
+                float a = (i + 0.3f * rnd(i, 1, seed)) * 2 * kPi / n;
+                Vec3 o = dirFromYaw(a), side{-o.z, 0, o.x};
+                Vec3 tip = p + o * (s * 0.5f) + Vec3{0, s * 0.5f * lift, 0};
+                Vec3 mid = p + o * (s * 0.3f) + Vec3{0, s * 0.2f * lift, 0};
+                petals.tri(p, mid + side * (s * 0.17f), tip, 0.7f, 0.95f, 1.0f);
+                petals.tri(p, tip, mid - side * (s * 0.17f), 0.7f, 1.0f, 0.95f);
+            }
+            if (lod == 0) addGem(centre, p + Vec3{0, s * 0.06f, 0}, {s * 0.1f, s * 0.08f, s * 0.1f});
+            break;
+        }
+        case kBloomBell: {
+            // Hanging bell: a short flared tube pointing down.
+            int sides = lod == 0 ? 5 : 3;
+            Vec3 top = p, bot = p - Vec3{0, s * 0.7f, 0};
+            addLimb(petals, sides, top, bot, s * 0.14f, s * 0.36f, 0.6f, 1.0f);
+            break;
+        }
+        case kBloomSpike: {
+            int n = lod == 0 ? 7 : 3;
+            for (int i = 0; i < n; ++i) {
+                float t = i / (float)n;
+                float a = i * 2.39996f;
+                float r = s * 0.16f * (1.0f - t * 0.6f);
+                addGem(petals, p + Vec3{std::cos(a) * r, s * 1.4f * t, std::sin(a) * r},
+                       Vec3{s, s * 1.2f, s} * (0.15f * (1.0f - t * 0.5f)));
+            }
+            break;
+        }
+        case kBloomBerries: {
+            int n = lod == 0 ? 5 : 2;
+            for (int i = 0; i < n; ++i) {
+                float a = i * 2.39996f + seed, r = s * 0.22f * std::sqrt((i + 0.5f) / n);
+                addGem(petals, p + Vec3{std::cos(a) * r, -s * 0.12f * (i % 3), std::sin(a) * r}, {s * 0.19f, s * 0.19f, s * 0.19f});
+            }
+            break;
+        }
+        case kBloomPods: {
+            addGem(petals, p, {s * 0.2f, s * 0.42f, s * 0.2f});
+            break;
+        }
+        case kBloomPuff: {
+            addBlob(petals, lod == 0 ? 1 : 0, p + Vec3{0, s * 0.2f, 0}, {s * 0.32f, s * 0.32f, s * 0.32f}, 0.15f, seed, 0.7f, 1.0f);
+            break;
+        }
+        case kBloomUmbel: {
+            // A flat dome of tiny flowers.
+            int n = lod == 0 ? 7 : 4;
+            Vec3 c = p + Vec3{0, s * 0.08f, 0};
+            for (int i = 0; i < n; ++i) {
+                float a0 = i * 2 * kPi / n, a1 = (i + 1) * 2 * kPi / n;
+                petals.tri(c + Vec3{0, s * 0.12f, 0}, c + dirFromYaw(a1) * (s * 0.5f), c + dirFromYaw(a0) * (s * 0.5f), 1.0f, 0.8f, 0.8f);
+            }
+            break;
+        }
+        case kBloomDisc: {
+            // A big round head: dark seed disc and a ring of petals, facing sideways and up.
+            int n = lod == 0 ? 12 : 6;
+            Vec3 f = normalize(Vec3{0.8f, 0.6f, 0}), side{0, 0, 1}, up = normalize(cross(side, f));
+            for (int i = 0; i < n; ++i) {
+                float a = i * 2 * kPi / n, b = (i + 0.5f) * 2 * kPi / n, c = (i + 1) * 2 * kPi / n;
+                Vec3 ra = side * std::cos(a) + up * std::sin(a), rb = side * std::cos(b) + up * std::sin(b),
+                     rc = side * std::cos(c) + up * std::sin(c);
+                centre.tri(p + f * (s * 0.06f), p + ra * (s * 0.25f), p + rc * (s * 0.25f), 0.8f);
+                petals.tri(p + ra * (s * 0.22f), p + rb * (s * 0.5f) - f * (s * 0.05f), p + rc * (s * 0.22f), 0.9f, 1.0f, 0.9f);
+            }
+            break;
+        }
+        case kBloomCaps: case kBloomNone: break;
+    }
+}
+
+void buildPlant(PropMesh& m, int lod, uint32_t plant) {
+    const PlantDef& d = plantDef(plant);
+    const PlantLook& L = d.look;
+    const float H = L.height;
+    const uint32_t seed = 9000u + plant * 37u;
+    const RGB leafC{L.leaf[0], L.leaf[1], L.leaf[2]}, bloomC{L.bloom3[0], L.bloom3[1], L.bloom3[2]};
+    const RGB stemC{L.leaf[0] * 0.85f, L.leaf[1] * 0.9f, L.leaf[2] * 0.8f};
+    const uint32_t bloomLayer = kTexFungus | kBloomFlag | (L.glow ? kGlow : 0u);
+    Part leaves(leafC, kTexFoliage, true), stems(stemC, kTexFoliage), petals(bloomC, bloomLayer, true),
+        centre({0.80f, 0.62f, 0.16f}, kTexFungus | kBloomFlag), body(leafC, kTexFungus);
+    if (L.bloom == kBloomDisc) centre = Part({0.22f, 0.14f, 0.08f}, kTexFungus | kBloomFlag);
+    const bool picked = gPicked;
+    const bool hasBloom = L.bloom != kBloomNone && L.bloom != kBloomCaps;
+    const bool showBloom = hasBloom && !picked;
+    // Picking a leafy plant (no flowers) cuts it back.
+    const float cut = (picked && !hasBloom) ? 0.5f : 1.0f;
+    auto few = [&](int n0, int n1) { return lod == 0 ? vn(n0) : n1; };
+
+    switch (L.form) {
+        case kFormRosette: {
+            bool big = H > 0.9f;  // elephant ears: big leaves held up on stalks
+            int n = few(big ? 6 : 8, 4);
+            for (int i = 0; i < n; ++i) {
+                float a = (i + 0.4f * rnd(i, 0, seed)) * 2 * kPi / n;
+                if (big) {
+                    float h = H * (0.5f + 0.4f * rnd(i, 1, seed)) * cut;
+                    Vec3 tip = dirFromYaw(a) * (H * 0.25f) + Vec3{0, h, 0};
+                    addLimb(stems, 3, {0, 0, 0}, tip, 0.015f, 0.01f);
+                    addLeaf(leaves, tip, a, -0.5f, H * 0.55f * cut, H * 0.4f * cut, lod == 0 ? 3 : 2);
+                } else {
+                    addLeaf(leaves, Vec3{0, 0.01f, 0}, a, 0.35f + 0.3f * rnd(i, 1, seed), H * 0.55f * cut,
+                            H * 0.22f * cut, lod == 0 ? 3 : 2);
+                }
+            }
+            if (!hasBloom) break;
+            int stalks = few(3, 2);
+            for (int k = 0; k < stalks; ++k) {
+                float a = k * 2.39996f + 0.7f, r = H * 0.12f * (k > 0);
+                Vec3 base = dirFromYaw(a) * r;
+                float h = H * (0.8f + 0.25f * rnd(k, 3, seed));
+                if (picked) { addLimb(stems, 3, base, base + Vec3{0, h * 0.25f, 0}, 0.012f, 0.01f); continue; }
+                if (L.bloom == kBloomBell) {
+                    // Arching stalk with bells hanging along its outer half.
+                    Vec3 mid = base + Vec3{0, h, 0}, tip = base + dirFromYaw(a) * (H * 0.35f) + Vec3{0, h * 0.8f, 0};
+                    addLimb(stems, 3, base, mid, 0.012f, 0.009f);
+                    addLimb(stems, 3, mid, tip, 0.009f, 0.006f);
+                    int bells = lod == 0 ? 3 : 1;
+                    for (int b = 0; b < bells; ++b) {
+                        float t = (b + 1.0f) / (bells + 0.5f);
+                        addBloom(petals, centre, kBloomBell, mid + (tip - mid) * t, H * 0.25f, seed + k, lod);
+                    }
+                } else {
+                    Vec3 top = base + Vec3{0, h, 0};
+                    addLimb(stems, 3, base, top, 0.012f, 0.009f);
+                    addBloom(petals, centre, L.bloom, top, H * (L.bloom == kBloomSpike ? 0.25f : 0.4f), seed + k, lod);
+                }
+            }
+            break;
+        }
+        case kFormTuft: {
+            int n = few(14, 6);
+            for (int i = 0; i < n; ++i) {
+                float a = rnd(i, 0, seed) * 2 * kPi, r = 0.08f * H * rnd(i, 1, seed);
+                addBlade(leaves, dirFromYaw(a) * r, a, H * (0.55f + 0.4f * rnd(i, 2, seed)) * cut, 0.02f + H * 0.03f,
+                         0.3f + 0.5f * rnd(i, 3, seed), lod == 0 ? 3 : 2);
+            }
+            if (!hasBloom) break;
+            int stalks = few(5, 3);
+            for (int k = 0; k < stalks; ++k) {
+                float a = k * 2.39996f, r = H * 0.12f * rnd(k, 5, seed);
+                Vec3 base = dirFromYaw(a) * r;
+                Vec3 top = base + dirFromYaw(a) * (H * 0.15f) + Vec3{0, H * (0.85f + 0.3f * rnd(k, 6, seed)), 0};
+                if (picked) { addLimb(stems, 3, base, base + (top - base) * 0.3f, 0.008f, 0.006f); continue; }
+                addLimb(stems, 3, base, top, 0.008f, 0.006f);
+                float s = L.bloom == kBloomSpike ? H * 0.2f : H * 0.25f;
+                addBloom(petals, centre, L.bloom, top, s, seed + k, lod);
+            }
+            break;
+        }
+        case kFormShrub: {
+            float sc = picked && !hasBloom ? 0.65f : 1.0f;
+            // A loose clump of small leafy balls rather than one big lump.
+            std::vector<Blob> blobs = {{{0, H * 0.5f * sc, 0}, {H * 0.36f * sc, H * 0.36f * sc, H * 0.36f * sc}},
+                                       {{H * 0.3f * sc, H * 0.32f * sc, H * 0.12f * sc}, {H * 0.28f * sc, H * 0.3f * sc, H * 0.28f * sc}},
+                                       {{-H * 0.26f * sc, H * 0.3f * sc, -H * 0.16f * sc}, {H * 0.27f * sc, H * 0.28f * sc, H * 0.27f * sc}},
+                                       {{-H * 0.05f * sc, H * 0.28f * sc, H * 0.3f * sc}, {H * 0.25f * sc, H * 0.26f * sc, H * 0.25f * sc}}};
+            if (lod > 0) blobs.resize(1);
+            Part bush(leafC, kTexFoliage);
+            for (size_t i = 0; i < blobs.size(); ++i)
+                addBlob(bush, lod == 0 ? 1 : 0, blobs[i].c, blobs[i].r, 0.35f, seed + (uint32_t)i, 0.35f, 1.0f);
+            Vec3 c{0, H * 0.3f, 0};
+            bush.emit(m, true, &c, 0.5f);
+            if (!showBloom) break;
+            int n = few(11, 5);
+            for (int k = 0; k < n; ++k) {
+                // On the outside of the bush, mostly its upper half.
+                float a = k * 2.39996f + rnd(k, 0, seed), up = 0.15f + 0.9f * rnd(k, 1, seed);
+                Vec3 dir = normalize(Vec3{std::cos(a), up, std::sin(a)});
+                Vec3 p = Vec3{0, H * 0.42f, 0} + Vec3{dir.x * H * 0.5f, dir.y * H * 0.42f, dir.z * H * 0.5f};
+                addBloom(petals, centre, L.bloom, p, H * (L.bloom == kBloomPods ? 0.2f : 0.22f), seed + k, lod);
+            }
+            break;
+        }
+        case kFormFern: {
+            int n = few(picked ? 4 : 8, picked ? 3 : 5);
+            for (int i = 0; i < n; ++i) {
+                float a = (i + 0.4f * rnd(i, 0, seed)) * 2 * kPi / n;
+                addFrond(leaves, {0, 0.02f, 0}, a, 1.6f + 0.6f * rnd(i, 1, seed), H * (0.7f + 0.3f * rnd(i, 2, seed)) * cut,
+                         H * 0.13f, 1.3f, lod == 0 ? 5 : 3);
+            }
+            if (lod == 0 && !picked)  // curled fiddleheads in the middle
+                for (int k = 0; k < 3; ++k)
+                    addGem(stems, Vec3{std::cos(k * 2.1f) * 0.04f, H * 0.18f, std::sin(k * 2.1f) * 0.04f},
+                           {H * 0.04f, H * 0.04f, H * 0.04f});
+            break;
+        }
+        case kFormMushrooms: {
+            bool ring = std::string(d.name) == "Fairy Ring";
+            if (std::string(d.name) == "Toadstool") stems = Part({0.92f, 0.90f, 0.86f}, kTexFungus | kBloomFlag);
+            int n = ring ? few(9, 5) : few(5, 2);
+            Part caps(bloomC, kTexFungus | kBloomFlag | (L.glow ? kGlow : 0u)),
+                gills({L.leaf[0] * 0.8f, L.leaf[1] * 0.78f, L.leaf[2] * 0.75f}, kTexFungus | kBloomFlag);
+            for (int k = 0; k < n; ++k) {
+                float a = ring ? k * 2 * kPi / n : k * 2.39996f;
+                float r = ring ? 0.55f : H * 0.6f * std::sqrt(k / (float)n);
+                float sz = (ring ? 0.85f + 0.3f * rnd(k, 0, seed) : 1.0f - 0.45f * k / n) * H;
+                Vec3 base = dirFromYaw(a) * r;
+                float h = sz * (0.7f + 0.3f * rnd(k, 1, seed)), cr = sz * 0.5f;
+                if (picked) {
+                    addLimb(body, lod == 0 ? 5 : 3, base, base + Vec3{0, h * 0.25f, 0}, sz * 0.11f, sz * 0.1f);
+                    continue;
+                }
+                Vec3 top = base + Vec3{dirFromYaw(a).x * sz * 0.1f, h, dirFromYaw(a).z * sz * 0.1f};
+                addLimb(body, lod == 0 ? 5 : 3, base, top, sz * 0.12f, sz * 0.09f);
+                // Chanterelles and dustcaps are funnels; frostcaps and sleepcaps bells; the rest domes.
+                float capH = cr * 0.55f;
+                if (L.bloom3[0] > 0.85f && L.bloom3[1] > 0.55f && L.bloom3[2] < 0.3f) capH = -cr * 0.2f;
+                addCap(caps, gills, sidesFor(lod, 8, 5, 4), top - Vec3{0, std::max(capH, 0.0f) * 0.2f, 0}, cr,
+                       capH < 0 ? cr * 0.15f : capH, seed + k, 0.15f, lod == 0 ? 2 : 1);
+                if (lod == 0 && std::string(d.name) == "Toadstool")  // white spots
+                    for (int sp = 0; sp < 5; ++sp) {
+                        float sa = sp * 2.39996f, sr = cr * 0.55f * std::sqrt((sp + 0.5f) / 5);
+                        addGem(stems, top + Vec3{std::cos(sa) * sr, capH * 0.85f * (1.0f - sr / cr * 0.6f), std::sin(sa) * sr},
+                               {cr * 0.09f, cr * 0.04f, cr * 0.09f});
+                    }
+            }
+            body.emit(m, true);
+            caps.emit(m, true);
+            gills.emit(m, false);
+            break;
+        }
+        case kFormMat: {
+            float r = 0.12f + H * 1.1f;
+            Part cushion(leafC, kTexFoliage);
+            addBlob(cushion, lod == 0 ? 1 : 0, {0, H * 0.2f, 0}, {r, H * 0.6f, r * 0.85f}, 0.4f, seed, 0.4f, 0.9f);
+            cushion.emit(m, true);
+            if (lod == 0)
+                for (int i = 0; i < 6; ++i) {
+                    float a = i * kPi / 3 + rnd(i, 0, seed);
+                    addLeaf(leaves, dirFromYaw(a) * (r * 0.7f) + Vec3{0, H * 0.3f, 0}, a, 0.2f, r * 0.5f, r * 0.25f, 2);
+                }
+            if (!showBloom) break;
+            int n = few(9, 4);
+            for (int k = 0; k < n; ++k) {
+                float a = k * 2.39996f + rnd(k, 0, seed), rr = r * 0.8f * std::sqrt((k + 0.5f) / n);
+                float y = H * 0.2f + H * 0.75f * std::sqrt(std::max(0.0f, 1.0f - (rr / r) * (rr / r)));
+                addBloom(petals, centre, L.bloom, Vec3{std::cos(a) * rr, y, std::sin(a) * rr}, 0.06f + H * 0.25f, seed + k, lod);
+            }
+            break;
+        }
+        case kFormStalk: {
+            int n = few(4, 2);
+            for (int k = 0; k < n; ++k) {
+                float a = k * 2.39996f + rnd(k, 0, seed), r = H * 0.07f * (k > 0);
+                Vec3 base = dirFromYaw(a) * r;
+                float h = H * (0.75f + 0.25f * rnd(k, 1, seed)) * (picked ? 0.6f : 1.0f) * cut;
+                Vec3 top = base + dirFromYaw(a) * (H * 0.06f) + Vec3{0, h, 0};
+                addLimb(stems, 3, base, top, 0.008f + H * 0.008f, 0.005f + H * 0.004f);
+                int pairs = lod == 0 ? (H > 0.8f ? 3 : 2) : 1;
+                for (int p = 0; p < pairs; ++p) {
+                    float t = 0.2f + 0.55f * p / std::max(1, pairs);
+                    Vec3 at = base + (top - base) * t;
+                    float la = a + p * 1.6f, len = H * (0.28f - 0.08f * t);
+                    addLeaf(leaves, at, la, 0.2f, len, len * 0.45f, 2);
+                    addLeaf(leaves, at, la + kPi, 0.2f, len, len * 0.45f, 2);
+                }
+                if (!showBloom) continue;
+                switch (L.bloom) {
+                    case kBloomBell: case kBloomPods: {
+                        // Foxglove-style: bells (or pods) hanging along the top of the stem.
+                        int b = lod == 0 ? 5 : 2;
+                        for (int i = 0; i < b; ++i) {
+                            float t = 0.6f + 0.38f * i / b;
+                            Vec3 at = base + (top - base) * t + dirFromYaw(a + i * 2.1f) * (H * 0.04f);
+                            addBloom(petals, centre, L.bloom, at, H * 0.12f, seed + k * 7 + i, lod);
+                        }
+                        break;
+                    }
+                    case kBloomSpike:
+                        addBloom(petals, centre, kBloomSpike, top - Vec3{0, H * 0.25f, 0}, H * 0.2f, seed + k, lod);
+                        break;
+                    case kBloomDisc:
+                        addBloom(petals, centre, kBloomDisc, top, H * 0.3f, seed + k, lod);
+                        break;
+                    default:
+                        addBloom(petals, centre, L.bloom, top, H * (L.bloom == kBloomUmbel ? 0.3f : 0.22f), seed + k, lod);
+                        break;
+                }
+            }
+            break;
+        }
+        case kFormReeds: {
+            int n = few(9, 4);
+            for (int i = 0; i < n; ++i) {
+                float a = rnd(i, 0, seed) * 2 * kPi, r = H * 0.1f * rnd(i, 1, seed);
+                Vec3 base = dirFromYaw(a) * r;
+                float h = H * (0.6f + 0.4f * rnd(i, 2, seed)) * (picked ? 0.55f : 1.0f);
+                if (L.bloom == kBloomBell) {
+                    // Ghostpipe: pale waxy stems nodding over at the top.
+                    Vec3 top = base + Vec3{0, h, 0}, nod = top + dirFromYaw(a) * (h * 0.15f) - Vec3{0, h * 0.08f, 0};
+                    addLimb(body, 4, base, top, 0.012f, 0.01f);
+                    if (!picked) addBloom(petals, centre, kBloomBell, nod, h * 0.3f, seed + i, lod);
+                    continue;
+                }
+                addBlade(leaves, base, a, h, 0.025f + H * 0.012f, 0.12f, lod == 0 ? 3 : 2);
+            }
+            if (!showBloom || L.bloom == kBloomBell) break;
+            int heads = few(4, 2);
+            for (int k = 0; k < heads; ++k) {
+                float a = k * 2.39996f + 1.0f;
+                Vec3 base = dirFromYaw(a) * (H * 0.06f);
+                Vec3 top = base + Vec3{0, H * (0.9f + 0.15f * rnd(k, 4, seed)), 0};
+                addLimb(stems, 3, base, top, 0.008f, 0.006f);
+                if (L.bloom == kBloomPods)  // cattail: a long brown sausage below the tip
+                    addLimb(petals, lod == 0 ? 6 : 4, top - Vec3{0, H * 0.22f, 0}, top - Vec3{0, H * 0.05f, 0}, H * 0.025f,
+                            H * 0.025f, 0.7f, 1.0f);
+                else
+                    addBloom(petals, centre, L.bloom, top, H * 0.15f, seed + k, lod);
+            }
+            break;
+        }
+        case kFormVine: {
+            int runners = few(4, 2);
+            for (int k = 0; k < runners; ++k) {
+                float a = k * 2 * kPi / runners + rnd(k, 0, seed);
+                std::vector<Vec3> pts;
+                for (int i = 0; i <= 3; ++i) {
+                    float t = i / 3.0f;
+                    pts.push_back(dirFromYaw(a + t * 0.8f) * (0.9f * t) + Vec3{0, 0.03f, 0});
+                }
+                addPath(stems, 3, pts, 0.015f, 0.008f);
+                int lv = lod == 0 ? 4 : 1;
+                for (int i = 0; i < lv; ++i) {
+                    float t = (i + 0.5f) / lv;
+                    Vec3 at = dirFromYaw(a + t * 0.8f) * (0.9f * t) + Vec3{0, 0.03f, 0};
+                    addLeaf(leaves, at, a + t * 0.8f + (i % 2 ? 1.4f : -1.4f), 0.3f, 0.13f, 0.1f, 2);
+                }
+                if (!showBloom) continue;
+                Vec3 pod = dirFromYaw(a + 0.4f) * 0.5f + Vec3{0, H * 0.4f, 0};
+                if (std::string(d.name) == "Ghost Gourd")
+                    addBlob(petals, lod == 0 ? 1 : 0, pod - Vec3{0, H * 0.15f, 0}, {H * 0.3f, H * 0.26f, H * 0.34f}, 0.1f, seed + k, 0.5f, 1.0f);
+                else
+                    addBloom(petals, centre, kBloomBerries, pod, H * 0.8f, seed + k, lod);
+            }
+            break;
+        }
+        case kFormSucculent: {
+            int n = few(picked && !hasBloom ? 6 : 11, 6);
+            for (int i = 0; i < n; ++i) {
+                float a = (i + 0.3f * rnd(i, 0, seed)) * 2.39996f;
+                float up = 0.35f + 0.9f * (i / (float)n);
+                Vec3 dir = normalize(Vec3{std::cos(a), up, std::sin(a)});
+                addSpike(body, Vec3{0, 0.01f, 0} + dir * 0.02f, dir, H * (0.45f + 0.35f * rnd(i, 1, seed)) * cut,
+                         0.02f + H * 0.06f, 0.5f);
+            }
+            if (!hasBloom) break;
+            Vec3 top{0, H * 1.15f, 0};
+            if (L.bloom == kBloomStar) top = Vec3{0, H * 0.45f, 0};  // bitterroot: flowers nestled in the leaves
+            if (picked) break;
+            if (top.y > H * 0.5f) addLimb(stems, 3, {0, 0, 0}, top, 0.014f, 0.01f);
+            int b = L.bloom == kBloomStar ? few(3, 2) : 1;
+            for (int k = 0; k < b; ++k)
+                addBloom(petals, centre, L.bloom, top + dirFromYaw(k * 2.1f) * (0.05f * (b > 1)), H * 0.45f, seed + k, lod);
+            break;
+        }
+        case kFormCactus: {
+            addBlob(body, lod == 0 ? 1 : 0, {0, H * 0.32f, 0}, {H * 0.36f, H * 0.4f, H * 0.36f}, 0.1f, seed, 0.5f, 1.0f);
+            if (lod == 0) {
+                addBlob(body, 1, {H * 0.38f, H * 0.16f, H * 0.1f}, {H * 0.2f, H * 0.2f, H * 0.2f}, 0.1f, seed + 1, 0.5f, 1.0f);
+                // Spines: thin pale spikes in rows.
+                Part spines({0.86f, 0.80f, 0.62f}, kTexFungus);
+                for (int i = 0; i < 16; ++i) {
+                    float a = i * 2.39996f, up = -0.2f + 1.1f * ((i * 7) % 16) / 16.0f;
+                    Vec3 dir = normalize(Vec3{std::cos(a), up, std::sin(a)});
+                    Vec3 at = Vec3{0, H * 0.32f, 0} + Vec3{dir.x * H * 0.36f, dir.y * H * 0.4f, dir.z * H * 0.36f};
+                    addSpike(spines, at, dir, H * 0.12f, 0.006f);
+                }
+                spines.emit(m, false);
+            }
+            if (!showBloom) break;
+            int n = L.bloom == kBloomPods ? few(5, 3) : few(3, 2);
+            for (int k = 0; k < n; ++k) {
+                float a = k * 2 * kPi / n;
+                Vec3 at = Vec3{0, H * 0.7f, 0} + dirFromYaw(a) * (H * 0.18f);
+                addBloom(petals, centre, L.bloom, at, H * (L.bloom == kBloomPods ? 0.32f : 0.45f), seed + k, lod);
+            }
+            break;
+        }
+        case kFormLily: {
+            int n = few(4, 3);
+            for (int k = 0; k < n; ++k) {
+                float a = k * 2.39996f, r = k == 0 ? 0.0f : 0.25f + 0.1f * rnd(k, 0, seed);
+                Vec3 c = dirFromYaw(a) * r + Vec3{0, 0.07f, 0};
+                float pr = 0.18f + 0.06f * rnd(k, 1, seed);
+                int sides = lod == 0 ? 10 : 6;
+                for (int i = 0; i < sides - 1; ++i) {  // a round pad with a notch cut out
+                    float a0 = a + i * 2 * kPi / sides, a1 = a + (i + 1) * 2 * kPi / sides;
+                    leaves.tri(c, c + dirFromYaw(a1) * pr, c + dirFromYaw(a0) * pr, 1.0f, 0.85f, 0.85f);
+                }
+            }
+            if (showBloom) addBloom(petals, centre, kBloomCup, Vec3{0, 0.06f, 0}, 0.2f + H * 0.4f, seed, lod);
+            break;
+        }
+        case kFormPuffballs: {
+            int n = few(6, 3);
+            for (int k = 0; k < n; ++k) {
+                float a = k * 2.39996f, r = 0.32f * std::sqrt(k / (float)n);
+                float s = H * (0.5f - 0.25f * k / n) * (0.8f + 0.4f * rnd(k, 0, seed));
+                Vec3 c = dirFromYaw(a) * r + Vec3{0, s * (picked ? 0.25f : 0.8f), 0};
+                Vec3 rad = picked ? Vec3{s * 0.9f, s * 0.3f, s * 0.9f} : Vec3{s, s * 0.9f, s};
+                addBlob(body, lod == 0 ? 1 : 0, c, rad, 0.12f, seed + k, 0.45f, 1.0f);
+            }
+            break;
+        }
+        case kFormLichen: {
+            Part stone({0.73f, 0.73f, 0.73f}, kTexRock);
+            addBlob(stone, lod == 0 ? 1 : 0, {0, H * 0.2f, 0}, {H * 1.1f, H * 0.7f, H * 0.9f}, 0.5f, seed, 0.45f, 1.0f);
+            stone.emit(m, false);
+            int n = picked ? 1 : few(5, 2);
+            for (int k = 0; k < n; ++k) {
+                float a = k * 2.39996f, up = 0.4f + 0.5f * rnd(k, 0, seed);
+                Vec3 dir = normalize(Vec3{std::cos(a), up, std::sin(a)});
+                Vec3 at = Vec3{0, H * 0.2f, 0} + Vec3{dir.x * H * 1.0f, dir.y * H * 0.68f, dir.z * H * 0.8f};
+                addBlob(body, 0, at, {H * 0.35f, H * 0.1f, H * 0.35f}, 0.5f, seed + k, 0.7f, 1.0f);
+            }
+            break;
+        }
+    }
+    Vec3 mid{0, H * 0.4f, 0};
+    if (!stems.empty()) stems.emit(m, true);
+    if (!body.empty()) body.emit(m, true);
+    if (!leaves.empty()) leaves.emit(m, false, &mid, 0.5f);
+    if (!petals.empty()) petals.emit(m, false);
+    if (!centre.empty()) centre.emit(m, false);
+}
+
 using Builder = void (*)(PropMesh&, int);
 
 struct Entry { PropInfo info; Builder build; };
 
 // name, height, trunk radius, draw distance, wind, small; builder.
-const Entry kEntries[kPropTypeCount] = {
+const Entry kEntries[kPlantFirst] = {
     {{"bush", 2.5f, 0.0f, 500, 255, true}, buildBush},
     {{"rock", 2.0f, 0.0f, 800, 0, true}, buildRock},
     {{"wayside oak", 14.0f, 0.75f, 2000, 170, false}, buildOak},
@@ -1495,10 +1983,43 @@ const Entry kEntries[kPropTypeCount] = {
 
 }  // namespace
 
-const PropInfo& propInfo(uint32_t t) { return kEntries[t < kPropTypeCount ? t : 0].info; }
+// Plants: small, swaying (mushrooms and lichen don't), drawn out to 140 m, never block walking.
+const PropInfo& plantInfo(uint32_t plant) {
+    static PropInfo infos[kPlantTypes];
+    static bool built = false;
+    if (!built) {
+        static_assert(kPlantTypes == kPlantCount, "plant table and prop types disagree");
+        for (uint32_t i = 0; i < kPlantTypes; ++i) {
+            const PlantDef& d = plantDef(i);
+            bool still = d.look.form == kFormMushrooms || d.look.form == kFormLichen || d.look.form == kFormPuffballs ||
+                         d.look.form == kFormCactus || d.look.form == kFormLily;
+            infos[i] = {d.name, d.look.height * 1.4f + 0.3f, 0.0f, 140.0f, (uint8_t)(still ? 0 : 255), true};
+        }
+        built = true;
+    }
+    return infos[plant < kPlantTypes ? plant : 0];
+}
+
+const PropInfo& propInfo(uint32_t t) {
+    if (t >= kPlantFirst) return plantInfo(t - kPlantFirst);
+    return kEntries[t].info;
+}
 
 void buildPropMeshes(PropMesh meshes[kPropModelCount][kPropLods]) {
-    for (uint32_t t = 0; t < kPropTypeCount; ++t)
+    for (uint32_t t = kPlantFirst; t < kPropTypeCount; ++t)
+        for (uint32_t v = 0; v < kPropVariants; ++v)
+            for (int lod = 0; lod < kPropLods; ++lod) {
+                PropMesh& m = meshes[propModel(t, v)][lod];
+                m = {};
+                // Far away (level 1 and the unused level 2) all six share the unpicked base look;
+                // the shader hides its blooms on picked plants.
+                bool far = lod >= 1;
+                setVariant(far ? 0 : (int)(v % kPickedVariant), plantInfo(t - kPlantFirst).height, t);
+                gPicked = !far && v >= kPickedVariant;
+                buildPlant(m, far ? 1 : 0, t - kPlantFirst);
+            }
+    gPicked = false;
+    for (uint32_t t = 0; t < kPlantFirst; ++t)
         for (uint32_t v = 0; v < kPropVariants; ++v)
             for (int lod = 0; lod < kPropLods; ++lod) {
                 bool small = kEntries[t].info.small;

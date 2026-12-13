@@ -11,6 +11,7 @@
 #include <cmath>
 #include <thread>
 
+#include "alchemy.h"
 #include "biome.h"
 #include "game.h"
 #include "log.h"
@@ -164,6 +165,50 @@ int main(int argc, char** argv) {
             {kTreeKapok, kTreeCoconutPalm, kTreeBanyan, kTreeFern, kTreeBamboo, kTreeFlameTree});
     gallery("gallery_mushroom", 0.595, 0.54, kRegionMushroom,
             {kTreeParasol, kTreeShelfTower, kTreePuffball, kTreeMorel, kTreeInkcap, kTreeGlowcap});
+    // Plant galleries: three species per shot, each as two fresh plants and one picked
+    // (plants_<biome>_1.._3). The camera stands 4.5 m south of the row.
+    std::vector<Gallery> plantGalleries;
+    auto plantGallery = [&](const char* name, double fx, double fz, Region r) {
+        std::vector<uint32_t> species;
+        for (uint32_t i = 0; i < kPlantCount; ++i)
+            if (plantDef(i).home == (r == kRegionCount ? kAnyRegion : (uint8_t)r)) species.push_back(i);
+        Region where = r == kRegionCount ? kRegionPlains : r;
+        for (size_t part = 0; part * 3 < species.size(); ++part) {
+            double ox = part * 300.0 / 840000.0;
+            DVec3 at = inRegion(fx + ox, fz, where, [&](double x, double z, float) {
+                float worst = 0, wet = 0;
+                for (int k = -3; k <= 3; ++k) {
+                    worst = std::max(worst, T.slopeAt(x + k * 3.0, z));
+                    for (double dz : {0.0, 5.0})
+                        if (T.waterAt(x + k * 3.0, z + dz) > T.heightAt(x + k * 3.0, z + dz) - 0.5f) wet += 1;
+                }
+                float taken = 0;
+                for (const Gallery& o : galleries) if (std::fabs(o.at.x - x) < 450 && std::fabs(o.at.z - z) < 450) taken = 50;
+                for (const Gallery& o : plantGalleries) if (std::fabs(o.at.x - x) < 200 && std::fabs(o.at.z - z) < 200) taken = 50;
+                return -6 * worst - wet - taken - (T.roadEdgeDistance(x, z) < 60 ? 5.0f : 0.0f);
+            });
+            std::vector<uint32_t> models;
+            for (size_t k = part * 3; k < std::min(species.size(), part * 3 + 3); ++k) {
+                uint32_t t = kPlantFirst + species[k];
+                models.push_back(propModel(t, 0));
+                models.push_back(propModel(t, 1));
+                models.push_back(propModel(t, kPickedVariant));
+            }
+            game.vegetation().addShowcase(at.x, at.z, models, 1.05f, 30.0f);
+            plantGalleries.push_back({std::string(name) + "_" + std::to_string(part + 1), at});
+        }
+    };
+    plantGallery("plants_shared", 0.47, 0.50, kRegionCount);
+    plantGallery("plants_forest", 0.545, 0.305, kRegionForest);
+    plantGallery("plants_plains", 0.50, 0.51, kRegionPlains);
+    plantGallery("plants_arctic", 0.50, 0.175, kRegionArctic);
+    plantGallery("plants_mountains", 0.36, 0.465, kRegionMountains);
+    plantGallery("plants_desert", 0.545, 0.755, kRegionDesert);
+    plantGallery("plants_swamp", 0.66, 0.665, kRegionSwamp);
+    plantGallery("plants_jungle", 0.55, 0.89, kRegionJungle);
+    plantGallery("plants_mushroom", 0.595, 0.545, kRegionMushroom);
+    const float plantBack = std::getenv("RPG_PLANT_BACK") ? (float)std::atof(std::getenv("RPG_PLANT_BACK")) : 3.4f;
+
     const float galleryBack = std::getenv("RPG_GALLERY_BACK") ? (float)std::atof(std::getenv("RPG_GALLERY_BACK")) : 56.0f;
 
     // A dry spot about 150 m from inland water (a pond, lake or stream), and the yaw that faces it.
@@ -263,6 +308,17 @@ int main(int argc, char** argv) {
         {"fly_high", spawn, sy + 2.5f, 0.0f, 0.0f, -0.25f, 3000.0f},
         {"fly_very_high", DVec3{0.45 * 840000, 0, 0.62 * 840000}, 0.0f, 0.0f, 0.0f, -0.55f, 12000.0f},
     };
+    for (const Gallery& g : plantGalleries)
+        shots.push_back({g.name, DVec3{g.at.x, 0, g.at.z + plantBack}, 0.0f, 0.0f, -0.5f, -0.32f});
+    // Walking views of each biome's ground, looking a little down to show the plants.
+    shots.push_back({"ground_forest", forest, 0.4f, 0.0f, 0.0f, -0.3f});
+    shots.push_back({"ground_plains", plains, -kPi * 0.5f, 0.0f, 0.0f, -0.3f});
+    shots.push_back({"ground_arctic", arctic, 1.0f, 0.0f, 0.0f, -0.3f});
+    shots.push_back({"ground_mountains", mountains, kPi * 0.5f, 0.0f, 0.0f, -0.3f});
+    shots.push_back({"ground_desert", desert, 2.5f, 0.0f, 0.0f, -0.3f});
+    shots.push_back({"ground_swamp", swamp, 0.8f, 0.0f, 0.0f, -0.3f});
+    shots.push_back({"ground_jungle", jungle, 0.0f, 0.0f, 0.0f, -0.3f});
+    shots.push_back({"ground_mushroom", mushroom, 2.0f, 0.0f, 0.0f, -0.3f});
     for (const Gallery& g : galleries)
         shots.push_back({g.name, DVec3{g.at.x, 0, g.at.z + galleryBack}, 0.0f, 0.0f, 2.0f, 0.16f});
     InputState idle;
@@ -288,7 +344,7 @@ int main(int argc, char** argv) {
         stream(p.pos.x, p.pos.z);
         p.pos.y += s.lift;
         FrameInfo f = game.frame((float)W / H);
-        if (s.lift > 0) p.pos.y -= s.lift;
+        if (s.lift != 0) p.pos.y -= s.lift;
         // A few warm-up frames so every nearby tile and prop cell is on the GPU.
         for (int i = 0; i < 6; ++i) {
             renderer.loadEverythingNextFrame();
@@ -315,6 +371,117 @@ int main(int argc, char** argv) {
         const RenderStats& st = renderer.stats();
         LOGI("%s: %d chunks, %d props in %d draws, %d triangles, player at (%.0f, %.1f, %.0f)%s",
              path.c_str(), st.chunksDrawn, st.props, st.propDraws, st.triangles, p.pos.x, p.pos.y, p.pos.z, p.swimming ? " swimming" : "");
+    }
+
+    // ---- Alchemy UI views (ui_*): stand by a wild plant, pick it, fill the satchel, brew. ----
+    auto wantShot = [&](const char* name) {
+        return !only || std::strstr((std::string(",") + only + ",").c_str(), (std::string(",") + name + ",").c_str());
+    };
+    if (wantShot("ui_pick") || wantShot("ui_pick_touch") || wantShot("ui_satchel") || wantShot("ui_potions") ||
+        wantShot("ui_effects")) {
+        auto capture = [&](const std::string& name, bool touch) {
+            InputState in;
+            in.touchMode = touch;
+            game.update(0.016f, in);
+            UiBatch ui;
+            game.buildUi(ui, (float)W, (float)H);
+            FrameInfo f = game.frame((float)W / H);
+            f.ui = &ui;
+            for (int i = 0; i < 4; ++i) {
+                renderer.loadEverythingNextFrame();
+                ctx.immediate([&](VkCommandBuffer cmd) { renderer.record(cmd, fb, {W, H}, f); });
+            }
+            ctx.immediate([&](VkCommandBuffer cmd) {
+                renderer.record(cmd, fb, {W, H}, f);
+                VkBufferImageCopy region{};
+                region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                region.imageExtent = {W, H, 1};
+                vkCmdCopyImageToBuffer(cmd, color.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback.buffer, 1, &region);
+            });
+            void* mapped;
+            VK_CHECK(vkMapMemory(ctx.device, readback.memory, 0, VK_WHOLE_SIZE, 0, &mapped));
+            std::string path = std::string(argv[2]) + "_" + name + ".ppm";
+            FILE* out = std::fopen(path.c_str(), "wb");
+            std::fprintf(out, "P6\n%u %u\n255\n", W, H);
+            const uint8_t* px = (const uint8_t*)mapped;
+            for (size_t i = 0; i < (size_t)W * H; ++i) std::fwrite(px + i * 4, 1, 3, out);
+            std::fclose(out);
+            vkUnmapMemory(ctx.device, readback.memory);
+            LOGI("%s written", path.c_str());
+        };
+        // A wild flower in the Sunmeadows: stand 1.8 m from it and look at it.
+        Player& p = game.player();
+        p.flying = false;
+        stream(plains.x, plains.z);
+        Vegetation& veg = game.vegetation();
+        int cx = (int)(plains.x / veg.cellSize()), cz = (int)(plains.z / veg.cellSize());
+        const PlantSpot* spot = nullptr;
+        double sx = 0, sz = 0;
+        for (int r = 0; r < 3 && !spot; ++r)
+            for (int dz = -r; dz <= r && !spot; ++dz)
+                for (int dx = -r; dx <= r && !spot; ++dx) {
+                    const PropCell& c = veg.cell(cx + dx, cz + dz);
+                    for (const PlantSpot& ps : c.plants)
+                        if (!ps.picked && plantDef(ps.plant).look.bloom != kBloomNone && plantDef(ps.plant).look.height > 0.4f) {
+                            spot = &ps;
+                            sx = veg.cellOriginX(cx + dx) + ps.pos[0];
+                            sz = veg.cellOriginZ(cz + dz) + ps.pos[2];
+                            break;
+                        }
+                }
+        if (spot) {
+            float sy = spot->pos[1], size = spot->size;
+            p.pos = DVec3{sx, sy, sz + 1.8};
+            p.yaw = 0;
+            for (int i = 0; i < 4; ++i) game.update(0.05f, idle);
+            float eye = (float)(p.pos.y + 1.7 - (sy + size * 0.5f));
+            p.pitch = -std::atan2(eye, 1.8f);
+            if (wantShot("ui_pick")) capture("ui_pick", false);
+            if (wantShot("ui_pick_touch")) capture("ui_pick_touch", true);
+            InputState pick;
+            pick.interact = true;
+            game.update(0.016f, pick);
+        }
+        // A satchel as after a few hours of gathering.
+        Satchel& bag = game.satchel();
+        const char* gathered[] = {"Bluebell", "Sun Poppy", "Cornflower", "Lavender", "Wild Strawberry", "Snowdrop",
+                                  "Goatberry", "Toadstool", "Blowball", "Chanterelle", "Glimmer Moss", "Fire Thistle"};
+        for (const char* n : gathered)
+            for (uint32_t i = 0; i < kPlantCount; ++i)
+                if (std::string(plantDef(i).name) == n) { bag.add(i, 3 + i % 5); bag.learn(i, 0); }
+        std::vector<ActiveEffect> fx;
+        for (uint32_t i = 0; i < kPlantCount; ++i)
+            if (std::string(plantDef(i).name) == "Wild Strawberry") bag.eat(i, fx);
+        auto id = [&](const char* n) { for (uint32_t i = 0; i < kPlantCount; ++i) if (std::string(plantDef(i).name) == n) return i; return 0u; };
+        bag.add(id("Blowball"), 2); bag.add(id("Wild Strawberry"), 2); bag.add(id("Goatberry"), 2);
+        bag.brew({id("Blowball"), id("Wild Strawberry")});        // swiftness
+        bag.brew({id("Goatberry"), id("Wild Strawberry")});        // restore stamina + swiftness
+        bag.brew({id("Toadstool"), id("Fire Thistle")});           // damage health + frenzy: a poison
+        game.openMenu(true);
+        InputState nav;
+        nav.confirm = true;                 // put the first ingredient in the mortar
+        game.update(0.016f, nav);
+        nav = {};
+        nav.navY = 1;
+        game.update(0.016f, nav);
+        game.update(0.016f, nav);
+        nav = {};
+        nav.confirm = true;                 // and the third
+        game.update(0.016f, nav);
+        if (wantShot("ui_satchel")) capture("ui_satchel", false);
+        nav = {};
+        nav.navX = 1;                       // potions tab
+        game.update(0.016f, nav);
+        if (wantShot("ui_potions")) capture("ui_potions", true);
+        nav = {};
+        nav.confirm = true;                 // drink the first potion
+        game.update(0.016f, nav);
+        nav = {};
+        nav.back = true;
+        game.update(0.016f, nav);
+        p.pitch = 0.05f;
+        if (wantShot("ui_effects")) capture("ui_effects", false);
+        std::printf("save file:\n%s", game.saveState().c_str());
     }
 
     vkDestroyFramebuffer(ctx.device, fb, nullptr);

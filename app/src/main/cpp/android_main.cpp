@@ -8,7 +8,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <ctime>
+#include <fstream>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -84,7 +87,46 @@ struct App {
     double lastTapTime = -10;
     TouchPointer touches[4];
     float stickX = 0, stickY = 0;
+    // Alchemy / menus
+    bool interactQueued = false, menuQueued = false, confirmQueued = false, backQueued = false, useQueued = false;
+    int navXQueued = 0, navYQueued = 0;
+    float hatX = 0, hatY = 0;      // d-pad reported as an axis (many handhelds do this)
+    bool stickNavHeld = false;     // left stick pushed far enough to step through a menu
+    bool tapQueued = false;
+    float tapX = 0, tapY = 0;      // in render pixels
+    bool touchMode = false;
+    UiBatch ui;
+    double nextSave = 0;
 };
+
+// The satchel, picked plants and stats are kept in the app's private folder.
+std::string savePath(App& a) {
+    const char* dir = a.android->activity->internalDataPath;
+    return dir ? std::string(dir) + "/save.txt" : std::string();
+}
+
+void saveGame(App& a) {
+    if (!a.gameReady) return;
+    std::string path = savePath(a);
+    if (path.empty()) return;
+    std::string tmp = path + ".tmp";
+    {
+        std::ofstream out(tmp, std::ios::trunc);
+        if (!out) return;
+        out << a.game.saveState();
+        if (!out) return;
+    }
+    std::rename(tmp.c_str(), path.c_str());
+}
+
+void loadGame(App& a) {
+    std::ifstream in(savePath(a));
+    if (!in) return;
+    std::stringstream ss;
+    ss << in.rdbuf();
+    a.game.loadState(ss.str());
+    LOGI("Loaded save");
+}
 
 // ---------------------------------------------------------------- swapchain
 
@@ -257,6 +299,8 @@ void tryLoadWorld(App& a) {
         return;
     }
     a.gameReady = true;
+    loadGame(a);
+    a.nextSave = now + 30.0;
     if (a.rendererReady) a.renderer.uploadTerrain(a.game.terrain(), &a.game.vegetation());
     a.lastTime = nowSeconds();
 }
@@ -296,6 +340,25 @@ void drawFrame(App& a) {
     in.flyToggle = a.flyToggleQueued;
     in.ascend = a.padAscend;
     in.descend = a.padDescend;
+    in.interact = a.interactQueued;
+    in.menu = a.menuQueued;
+    in.confirm = a.confirmQueued;
+    in.back = a.backQueued;
+    in.use = a.useQueued;
+    in.navX = a.navXQueued;
+    in.navY = a.navYQueued;
+    in.tap = a.tapQueued;
+    in.tapX = a.tapX;
+    in.tapY = a.tapY;
+    in.touchMode = a.touchMode;
+    if (a.game.menuOpen()) {
+        // Menus: the left stick steps through lists instead of walking.
+        float sy = a.padMoveY;
+        if (!a.stickNavHeld && std::fabs(sy) > 0.6f) { in.navY = sy > 0 ? -1 : 1; a.stickNavHeld = true; }
+        if (std::fabs(sy) < 0.3f) a.stickNavHeld = false;
+        in.moveX = in.moveY = in.lookX = in.lookY = 0;
+        in.jump = false;
+    }
     tryLoadWorld(a);
     if (a.gameReady) {
         a.game.update(dt, in);
@@ -304,10 +367,21 @@ void drawFrame(App& a) {
     }
     a.jumpQueued = false;
     a.flyToggleQueued = false;
+    a.interactQueued = a.menuQueued = a.confirmQueued = a.backQueued = a.useQueued = false;
+    a.navXQueued = a.navYQueued = 0;
+    a.tapQueued = false;
+    if (a.gameReady && t >= a.nextSave) {
+        saveGame(a);
+        a.nextSave = t + 30.0;
+    }
     a.input.lookDeltaYaw = 0;
     a.input.lookDeltaPitch = 0;
 
     FrameInfo info = a.game.frame((float)a.extent.width / (float)a.extent.height);
+    if (a.gameReady) {
+        a.game.buildUi(a.ui, (float)a.extent.width, (float)a.extent.height);
+        info.ui = &a.ui;
+    }
 
     VkCommandBuffer cmd = a.cmd[f];
     vkResetCommandBuffer(cmd, 0);
@@ -349,6 +423,50 @@ bool isGamepadButton(int32_t key) {
 int32_t handleKey(App& a, AInputEvent* e) {
     int32_t key = AKeyEvent_getKeyCode(e);
     bool down = AKeyEvent_getAction(e) == AKEY_EVENT_ACTION_DOWN;
+    bool press = down && AKeyEvent_getRepeatCount(e) == 0;
+    if (isGamepadButton(key) || (key >= AKEYCODE_A && key <= AKEYCODE_Z) || key == AKEYCODE_SPACE ||
+        key == AKEYCODE_TAB || key == AKEYCODE_ENTER)
+        a.touchMode = false;
+    const bool menu = a.gameReady && a.game.menuOpen();
+    // Menu and alchemy keys first.
+    switch (key) {
+        case AKEYCODE_BUTTON_X:
+        case AKEYCODE_E:
+            if (press) a.interactQueued = true;  // pick a plant / brew in the satchel
+            return 1;
+        case AKEYCODE_BUTTON_START:
+        case AKEYCODE_BUTTON_SELECT:
+        case AKEYCODE_TAB:
+        case AKEYCODE_I:
+            if (press) a.menuQueued = true;
+            return 1;
+        case AKEYCODE_DPAD_UP: if (press) a.navYQueued = -1; return 1;
+        case AKEYCODE_DPAD_DOWN: if (press) a.navYQueued = 1; return 1;
+        case AKEYCODE_DPAD_LEFT: if (press) a.navXQueued = -1; return 1;
+        case AKEYCODE_DPAD_RIGHT: if (press) a.navXQueued = 1; return 1;
+        case AKEYCODE_ENTER:
+        case AKEYCODE_DPAD_CENTER:
+            if (press) a.confirmQueued = true;
+            return 1;
+        case AKEYCODE_ESCAPE:
+            if (press && menu) a.backQueued = true;
+            return 1;
+        case AKEYCODE_BACK:
+            // The phone's back gesture closes the satchel; otherwise Android handles it.
+            if (!menu) return 0;
+            if (press) a.backQueued = true;
+            return 1;
+        default:
+            break;
+    }
+    if (menu) {
+        switch (key) {
+            case AKEYCODE_BUTTON_A: case AKEYCODE_SPACE: if (press) a.confirmQueued = true; return 1;
+            case AKEYCODE_BUTTON_B: if (press) a.backQueued = true; return 1;
+            case AKEYCODE_BUTTON_Y: case AKEYCODE_F: if (press) a.useQueued = true; return 1;
+            default: break;
+        }
+    }
     switch (key) {
         case AKEYCODE_BUTTON_A:
         case AKEYCODE_SPACE:
@@ -382,6 +500,14 @@ int32_t handleKey(App& a, AInputEvent* e) {
 }
 
 int32_t handleJoystick(App& a, AInputEvent* e) {
+    a.touchMode = false;
+    // D-pad as a hat axis: step through menus on each new press.
+    float hx = AMotionEvent_getAxisValue(e, AMOTION_EVENT_AXIS_HAT_X, 0);
+    float hy = AMotionEvent_getAxisValue(e, AMOTION_EVENT_AXIS_HAT_Y, 0);
+    if (std::fabs(hx) > 0.5f && std::fabs(a.hatX) <= 0.5f) a.navXQueued = hx > 0 ? 1 : -1;
+    if (std::fabs(hy) > 0.5f && std::fabs(a.hatY) <= 0.5f) a.navYQueued = hy > 0 ? 1 : -1;
+    a.hatX = hx;
+    a.hatY = hy;
     a.padMoveX = deadzone(AMotionEvent_getAxisValue(e, AMOTION_EVENT_AXIS_X, 0));
     a.padMoveY = -deadzone(AMotionEvent_getAxisValue(e, AMOTION_EVENT_AXIS_Y, 0));
     a.padLookX = deadzone(AMotionEvent_getAxisValue(e, AMOTION_EVENT_AXIS_Z, 0));
@@ -402,6 +528,13 @@ int32_t handleTouch(App& a, AInputEvent* e) {
     float lookSens = 3.2f / w;  // radians per pixel
     int32_t action = AMotionEvent_getAction(e);
     int32_t masked = action & AMOTION_EVENT_ACTION_MASK;
+    a.touchMode = true;
+    const bool menu = a.gameReady && a.game.menuOpen();
+    // Taps are handed to the UI in render pixels (the swapchain is smaller than the window).
+    auto toRender = [&](float x, float y, float& rx, float& ry) {
+        rx = x * (float)a.extent.width / w;
+        ry = y * (float)a.extent.height / h;
+    };
     size_t idx = (size_t)((action & AMOTION_EVENT_ACTION_POINTER_INDEX_MASK) >>
                           AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT);
 
@@ -416,7 +549,7 @@ int32_t handleTouch(App& a, AInputEvent* e) {
             t.id = AMotionEvent_getPointerId(e, idx);
             t.startX = t.lastX = AMotionEvent_getX(e, idx);
             t.startY = t.lastY = AMotionEvent_getY(e, idx);
-            t.isStick = t.startX < w * 0.5f;
+            t.isStick = t.startX < w * 0.5f && !menu;
             t.startTime = nowSeconds();
             t.moved = false;
             break;
@@ -434,7 +567,7 @@ int32_t handleTouch(App& a, AInputEvent* e) {
                 if (m > 1) { dx /= m; dy /= m; }
                 a.stickX = dx;
                 a.stickY = -dy;
-            } else {
+            } else if (!menu) {
                 a.input.lookDeltaYaw += (x - t->lastX) * lookSens;
                 a.input.lookDeltaPitch -= (y - t->lastY) * lookSens;
             }
@@ -445,8 +578,19 @@ int32_t handleTouch(App& a, AInputEvent* e) {
                masked == AMOTION_EVENT_ACTION_CANCEL) {
         auto release = [&](TouchPointer* t) {
             if (!t) return;
-            if (t->isStick) {
+            float rx = 0, ry = 0;
+            toRender(t->lastX, t->lastY, rx, ry);
+            bool quick = !t->moved && nowSeconds() - t->startTime < 0.35;
+            if (quick && a.gameReady && a.game.uiWantsTap(rx, ry)) {
+                // A button (Pick, Satchel, or anything in the satchel screen).
+                a.tapQueued = true;
+                a.tapX = rx;
+                a.tapY = ry;
+                if (t->isStick) a.stickX = a.stickY = 0;
+            } else if (t->isStick) {
                 a.stickX = a.stickY = 0;
+            } else if (menu) {
+                // Drags and slow presses inside the satchel do nothing.
             } else if (!t->moved && nowSeconds() - t->startTime < 0.25) {
                 // Quick tap on the right side = jump; a double tap switches flying on / off.
                 double now = nowSeconds();
@@ -498,7 +642,12 @@ void onCmd(android_app* app, int32_t cmd) {
             a.focused = true;
             a.lastTime = nowSeconds();
             break;
+        case APP_CMD_PAUSE:
+        case APP_CMD_SAVE_STATE:
+            saveGame(a);
+            break;
         case APP_CMD_LOST_FOCUS:
+            saveGame(a);
             a.focused = false;
             a.padMoveX = a.padMoveY = a.padLookX = a.padLookY = 0;
             a.stickX = a.stickY = 0;
@@ -526,6 +675,7 @@ void android_main(android_app* app) {
         while (ALooper_pollOnce(animating ? 0 : -1, nullptr, &events, (void**)&source) >= 0) {
             if (source) source->process(app, source);
             if (app->destroyRequested) {
+                saveGame(a);
                 onWindowDestroyed(a);
                 if (a.rendererReady) a.renderer.destroy();
                 if (a.deviceReady) {

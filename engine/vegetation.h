@@ -78,8 +78,13 @@ enum PropType : uint32_t {
     kTreeMorel,
     kTreeInkcap,
     kTreeGlowcap,       // glowing caps
-    kPropTypeCount
+    // Small plants and mushrooms you can pick for alchemy: one type per entry of the plant
+    // table in alchemy.cpp (kPlantFirst + plant index).
+    kPlantFirst
 };
+constexpr uint32_t kPlantTypes = 80;  // == kPlantCount in alchemy.h
+constexpr uint32_t kPropTypeCount = kPlantFirst + kPlantTypes;
+inline bool isPlantType(uint32_t t) { return t >= kPlantFirst && t < kPropTypeCount; }
 
 // Fixed facts about each prop type.
 struct PropInfo {
@@ -104,6 +109,9 @@ inline uint32_t propTypeOfModel(uint32_t model) { return model / kPropVariants; 
 // 3 wind-bent, 4 young and slender, 5 old and broad (keep in sync with shaders/props.vert).
 constexpr float kVariantHeight[kPropVariants] = {1.0f, 1.2f, 0.84f, 1.05f, 1.1f, 0.95f};
 constexpr float kVariantWidth[kPropVariants] = {1.0f, 0.84f, 1.2f, 1.0f, 0.74f, 1.35f};
+// Plants use their six models differently: 0-2 are three looks of the plant, 3-5 the same three
+// looks once picked (flowers, berries or caps gone, leaves cut back).
+constexpr uint32_t kPickedVariant = 3;
 // The farthest any prop is drawn.
 constexpr float kMaxPropDistance = 2000.0f;
 constexpr int kPropLods = 3;             // 0 = close-up detail ... 2 = far away
@@ -141,14 +149,25 @@ struct PropInstance {
 };
 static_assert(sizeof(PropInstance) == 28, "instance layout is shared with the shader");
 
+// A pickable plant in a cell (it is also one of the cell's instances).
+struct PlantSpot {
+    float pos[3];       // cell-relative, like instances
+    float size;         // metres tall at this instance's scale
+    uint32_t plant;     // index into the plant table (alchemy.h)
+    uint64_t key;       // stable id across sessions and devices, for the picked list
+    bool picked;
+};
+
 struct PropCell {
     int cx = 0, cz = 0;
+    uint32_t version = 0;  // changes when a plant in it is picked or grows back
     // Sorted by propBucket (type, sub-block, variant). Range of a bucket k is
     // [ranges[k], ranges[k + 1]).
     std::vector<PropInstance> instances;  // positions relative to the cell corner (y absolute)
     uint32_t ranges[kPropModelCount * kPropSubBlockCount + 1] = {};
     Vec3 boundsMin, boundsMax;  // relative to the cell corner
     std::vector<float> colliders;  // x, z, radius triples, cell-relative (trunks and big rocks)
+    std::vector<PlantSpot> plants;
     uint64_t lastUse = 0;
 
     uint32_t typeBegin(uint32_t t) const { return ranges[propBucket(t, 0, 0)]; }
@@ -177,6 +196,20 @@ public:
     // Pushes a walker of the given radius out of tree trunks and boulders.
     void collide(double& x, double& z, float radius);
 
+    // The unpicked plant nearest the line of sight from `eye` along `dir` (unit length), within
+    // `reach` metres. Returns false if none. `out` gets the plant and its world position.
+    struct PlantHit { uint32_t plant; uint64_t key; DVec3 pos; };
+    bool findPlant(const DVec3& eye, const Vec3& dir, float reach, PlantHit& out);
+    // Picks a plant: it shows as picked until `regrowSeconds` of game time have passed.
+    void pick(uint64_t key, double now);
+    // Grows back plants whose time has come (call now and then with the game clock).
+    void regrow(double now, double regrowSeconds);
+    // Change counter of a cell; differs from a drawn copy's version when it needs re-uploading.
+    uint32_t cellVersion(int cx, int cz) const;
+    // The picked list, for saving: key and the game time it was picked.
+    const std::unordered_map<uint64_t, double>& pickedPlants() const { return picked_; }
+    void setPickedPlants(const std::unordered_map<uint64_t, double>& p);
+
     // Draw distance in meters per type.
     static float drawDistance(PropType t) { return propInfo(t).drawDistance; }
 
@@ -195,6 +228,9 @@ private:
     uint32_t maxPerCell_ = 0;
     uint64_t useCounter_ = 0;
     std::unordered_map<int, PropCell> cache_;
+    std::unordered_map<uint64_t, double> picked_;    // plant key -> game time picked
+    std::unordered_map<int, uint32_t> versions_;     // cell key -> change counter (absent = 0)
+    void touchCell(uint64_t plantKey);
     struct Showcase { double x, z; std::vector<uint32_t> models; float spacing, clear; };
     std::vector<Showcase> showcases_;
 };
